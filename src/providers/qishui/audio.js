@@ -346,8 +346,9 @@ const writeDiskCache = async (key, value) => {
     if (!mods) return
     const { fs } = mods
     const paths = diskPaths(key)
-    const tmpBody = `${paths.body}.${process.pid}.tmp`
-    const tmpMeta = `${paths.meta}.${process.pid}.tmp`
+    const nonce = crypto.randomBytes(6).toString('hex')
+    const tmpBody = `${paths.body}.${process.pid}.${nonce}.tmp`
+    const tmpMeta = `${paths.meta}.${process.pid}.${nonce}.tmp`
     try {
         await fs.writeFile(tmpBody, value.buffer)
         await fs.writeFile(tmpMeta, JSON.stringify({
@@ -407,7 +408,6 @@ export const createQishuiPlayToken = (url, auth, mimeType) => {
         expiresAt: Date.now() + PLAY_TOKEN_TTL,
     })
     prunePlayTokens()
-    preloadQishuiAudio(url, auth)
     return token
 }
 
@@ -595,8 +595,22 @@ export const qishuiAudioResponse = async (ctx) => {
     let end = total - 1
     let status = 200
     if (match) {
-        start = match[1] ? Number(match[1]) : 0
-        end = match[2] ? Number(match[2]) : total - 1
+        const hasStart = Boolean(match[1])
+        const hasEnd = Boolean(match[2])
+        if (!hasStart && !hasEnd) {
+            return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } })
+        }
+        if (!hasStart && hasEnd) {
+            const suffix = Number(match[2])
+            if (!Number.isFinite(suffix) || suffix <= 0 || total <= 0) {
+                return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } })
+            }
+            start = Math.max(0, total - suffix)
+            end = total - 1
+        } else {
+            start = Number(match[1])
+            end = hasEnd ? Number(match[2]) : total - 1
+        }
         if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
             return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } })
         }

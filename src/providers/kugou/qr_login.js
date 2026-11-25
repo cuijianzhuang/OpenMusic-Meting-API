@@ -6,7 +6,22 @@ const APP_ID = 3116
 const CLIENT_VER = 11440
 const SRC_APP_ID = 2919
 const QR_TTL_MS = 5 * 60 * 1000
+const MAX_QR_SESSIONS = 500
 const sessions = new Map()
+
+const pruneSessions = () => {
+  const now = Date.now()
+  for (const [key, session] of sessions) {
+    if (now > Number(session.expiresAt || 0) + 60_000) {
+      sessions.delete(key)
+    }
+  }
+  while (sessions.size > MAX_QR_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
+}
 
 const text = (value) => String(value ?? '').trim()
 const md5 = (value) => createHash('md5').update(String(value)).digest('hex')
@@ -58,6 +73,7 @@ const requestKugouQr = async (path, params, cookie = '') => {
   const url = new URL(path, LOGIN_BASE)
   Object.entries(buildParams(params)).forEach(([key, value]) => url.searchParams.set(key, String(value)))
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       Accept: 'application/json, text/plain, */*',
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36',
@@ -89,6 +105,7 @@ const checkRequest = (key, device) => requestKugouQr('/v2/get_userinfo_qrcode', 
 export const getKugouQrSession = (key) => sessions.get(text(key)) || null
 
 export const createKugouQrSession = async ({ request = createRequest } = {}) => {
+  pruneSessions()
   const device = createDeviceIdentity()
   const response = await request(device)
   const key = text(response?.data?.qrcode || response?.data?.key || response?.qrcode || response?.key)

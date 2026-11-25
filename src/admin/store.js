@@ -51,6 +51,46 @@ const getApiLogCategory = (code, status) => API_LOG_CATEGORIES[code]
 const MAX_LOGIN_ATTEMPTS = 5
 const LOCKOUT_DURATION = 15 * 60 * 1000
 const TENCENT_SLIDER_COOLDOWN = 60 * 60 * 1000
+const SESSION_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const PASSWORD_HASH_PREFIX = 'scrypt:v1:'
+const MAX_LOGS_IN_MEMORY = 1000
+const MAX_MONITOR_LOGS_IN_MEMORY = 500
+const MAX_API_LOGS_IN_MEMORY = 1000
+const MAX_SECURITY_ENTRIES = 2000
+const DEFERRED_SAVE_DELAY_MS = 2000
+const ALL_STORE_MODULES = ['cookies', 'users', 'logs', 'security', 'config', 'monitorLogs', 'apiLogs', 'apiTokens']
+const ALLOWED_PUBLIC_COOKIE_FIELDS = new Set(['cookie', 'note', 'isActive'])
+const ALLOWED_INTERNAL_COOKIE_FIELDS = new Set([
+    'cookie', 'note', 'isActive', 'isValid', 'validatedAt', 'userInfo', 'validationError',
+    'refreshToken', 'urlErrorCount', 'lastFailedSongmid', 'tencentVerificationSongmid',
+    'tencentCooldownUntil', 'tencentSliderCount', 'fmErrorCount', 'fmCooldownUntil',
+    'fmSuccessCount', 'requestSuccessCount', 'source', 'contributionKey', 'providerName', 'contributionToken',
+])
+
+const safeEqualString = (left, right) => {
+    if (typeof left !== 'string' || typeof right !== 'string') return false
+    const leftBuf = Buffer.from(left, 'utf8')
+    const rightBuf = Buffer.from(right, 'utf8')
+    if (leftBuf.length !== rightBuf.length) return false
+    if (nodeCrypto?.timingSafeEqual) return nodeCrypto.timingSafeEqual(leftBuf, rightBuf)
+    return left === right
+}
+
+const isPrivateOrMetadataHost = (hostname) => {
+    const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    if (!host) return true
+    if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal' || host === 'metadata.goog') return true
+    if (/^169\.254\./.test(host)) return true
+    if (globalThis?.process?.env?.ALLOW_PRIVATE_WEBHOOK === '1') return false
+    if (/^(127\.|10\.|0\.)/.test(host)) return true
+    if (/^192\.168\./.test(host)) return true
+    const match172 = /^172\.(\d{1,3})\./.exec(host)
+    if (match172 && Number(match172[1]) >= 16 && Number(match172[1]) <= 31) return true
+    const match100 = /^100\.(\d{1,3})\./.exec(host)
+    if (match100 && Number(match100[1]) >= 64 && Number(match100[1]) <= 127) return true
+    if (host === '::1' || host === '::' || /^(fc|fd|fe[89ab])/i.test(host) || host.startsWith('::ffff:127.') || host.startsWith('::ffff:10.') || host.startsWith('::ffff:192.168.') || host.startsWith('::ffff:169.254.')) return true
+    return false
+}
 
 const isCookieAvailable = (cookie) => cookie.isActive !== false && cookie.isValid !== false
     && !(cookie.platform === 'tencent' && Number(cookie.tencentCooldownUntil) > Date.now())
@@ -208,12 +248,18 @@ class DataStore {
         this.config = {}
         this.monitorLogs = []
         this.apiLogs = []
+        this.apiLogDedupeIndex = new Map()
         this.apiTokens = new Map()
         this.cookieEncryptionKey = null
         this.dataDir = DATA_DIR
         this.backupTimer = null
         this.lastBackupDate = null
         this.isBackingUp = false
+        this.dirtyModules = new Set()
+        this.flushTimer = null
+        this.flushPromise = null
+        this.usersLoadFailed = false
+        this.exitHooksRegistered = false
         this.initialized = false
     }
 
@@ -236,12 +282,13 @@ class DataStore {
                 }
                 this.initCookieEncryptionKey()
                 await this.loadFromFile()
+                this.registerExitHooks()
             } catch (e) {
                 console.log('DataStore init:', e.message)
             }
         }
         
-        if (this.users.size === 0) {
+        if (this.users.size === 0 && !this.usersLoadFailed) {
             const username = String(config.ADMIN_USERNAME || 'admin').trim() || 'admin'
             const password = String(config.ADMIN_PASSWORD || 'admin123')
             this.users.set(username, {
@@ -250,7 +297,7 @@ class DataStore {
                 role: 'admin',
                 createdAt: Date.now()
             })
-            await this.saveToFile()
+            await this.saveToFile(['users'])
         }
 
         if (isServerRuntime && runtime === 'node') {
@@ -263,14 +310,70 @@ class DataStore {
         this.initialized = true
     }
 
-    hashPassword(password) {
+    legacyHashPassword(password) {
         let hash = 0
-        for (let i = 0; i < password.length; i++) {
-            const char = password.charCodeAt(i)
+        const text = String(password || '')
+        for (let i = 0; i < text.length; i++) {
+            const char = text.charCodeAt(i)
             hash = ((hash << 5) - hash) + char
             hash = hash & hash
         }
         return hash.toString(16)
+    }
+
+    hashPassword(password) {
+        const text = String(password || '')
+        if (runtime === 'node' && nodeCrypto?.scryptSync) {
+            const salt = nodeCrypto.randomBytes(16).toString('hex')
+            const derived = nodeCrypto.scryptSync(text, salt, 32).toString('hex')
+            return `${PASSWORD_HASH_PREFIX}${salt}:${derived}`
+        }
+        return this.legacyHashPassword(text)
+    }
+
+    verifyPassword(password, storedHash) {
+        const stored = String(storedHash || '')
+        if (!stored) return { valid: false, needsRehash: false }
+        if (stored.startsWith(PASSWORD_HASH_PREFIX)) {
+            const parts = stored.slice(PASSWORD_HASH_PREFIX.length).split(':')
+            if (parts.length !== 2 || !nodeCrypto?.scryptSync) return { valid: false, needsRehash: false }
+            const [salt, expectedHex] = parts
+            try {
+                const actual = nodeCrypto.scryptSync(String(password || ''), salt, 32)
+                const expected = Buffer.from(expectedHex, 'hex')
+                if (actual.length !== expected.length) return { valid: false, needsRehash: false }
+                return { valid: nodeCrypto.timingSafeEqual(actual, expected), needsRehash: false }
+            } catch {
+                return { valid: false, needsRehash: false }
+            }
+        }
+        const valid = safeEqualString(stored, this.legacyHashPassword(password))
+        return { valid, needsRehash: valid }
+    }
+
+    generateSessionToken() {
+        if (runtime === 'node' && nodeCrypto?.randomBytes) {
+            return nodeCrypto.randomBytes(32).toString('base64url')
+        }
+        return this.generateId()
+    }
+
+    registerExitHooks() {
+        if (this.exitHooksRegistered || runtime !== 'node' || !globalThis?.process?.on) return
+        this.exitHooksRegistered = true
+        const flushSyncOnExit = () => {
+            if (this.flushTimer) {
+                clearTimeout(this.flushTimer)
+                this.flushTimer = null
+            }
+            if (this.dirtyModules.size > 0) {
+                const modules = [...this.dirtyModules]
+                this.dirtyModules.clear()
+                this.writeModulesSync(modules)
+            }
+        }
+        globalThis.process.on('beforeExit', flushSyncOnExit)
+        globalThis.process.on('exit', flushSyncOnExit)
     }
 
     parseCookieEncryptionKey(value) {
@@ -358,21 +461,141 @@ class DataStore {
         }
         const dataDir = this.getDataDir()
         const cookiesPath = path.join(dataDir, COOKIES_FILE)
-        const temporaryPath = `${cookiesPath}.tmp`
+        const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
+        const temporaryPath = `${cookiesPath}.${process.pid}.${suffix}.tmp`
         fs.writeFileSync(temporaryPath, JSON.stringify(encrypted, null, 2), { mode: 0o600 })
         fs.renameSync(temporaryPath, cookiesPath)
         try { fs.chmodSync(cookiesPath, 0o600) } catch {}
     }
 
+    serializeModulePayload(moduleName) {
+        switch (moduleName) {
+            case 'cookies': {
+                const encrypted = {}
+                for (const [id, cookie] of this.cookies) {
+                    encrypted[id] = {
+                        ...cookie,
+                        cookie: this.cookieEncryptionKey
+                            ? this.encryptCookieValue(cookie.cookie, id, cookie.platform)
+                            : String(cookie.cookie || ''),
+                    }
+                }
+                return { file: COOKIES_FILE, content: JSON.stringify(encrypted, null, 2), mode: 0o600 }
+            }
+            case 'users':
+                return { file: USERS_FILE, content: JSON.stringify(Object.fromEntries(this.users), null, 2), mode: 0o600 }
+            case 'logs':
+                return { file: LOGS_FILE, content: JSON.stringify(this.logs.slice(-MAX_LOGS_IN_MEMORY), null, 2), mode: 0o644 }
+            case 'security':
+                return {
+                    file: SECURITY_FILE,
+                    content: JSON.stringify({
+                        loginAttempts: Object.fromEntries(this.loginAttempts),
+                        lockedAccounts: Object.fromEntries(this.lockedAccounts),
+                    }, null, 2),
+                    mode: 0o600,
+                }
+            case 'config':
+                return { file: CONFIG_FILE, content: JSON.stringify(this.config, null, 2), mode: 0o644 }
+            case 'monitorLogs':
+                return { file: MONITOR_LOGS_FILE, content: JSON.stringify(this.monitorLogs.slice(-MAX_MONITOR_LOGS_IN_MEMORY), null, 2), mode: 0o644 }
+            case 'apiLogs':
+                return { file: API_LOGS_FILE, content: JSON.stringify(this.apiLogs.slice(-MAX_API_LOGS_IN_MEMORY), null, 2), mode: 0o644 }
+            case 'apiTokens':
+                return { file: API_TOKENS_FILE, content: JSON.stringify(Object.fromEntries(this.apiTokens), null, 2), mode: 0o600 }
+            default:
+                return null
+        }
+    }
+
+    writeModulesSync(modules) {
+        if (runtime !== 'node') return
+        const dataDir = this.getDataDir()
+        if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true })
+        for (const moduleName of modules) {
+            const spec = this.serializeModulePayload(moduleName)
+            if (!spec) continue
+            const targetPath = path.join(dataDir, spec.file)
+            const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
+            const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
+            try {
+                fs.writeFileSync(temporaryPath, spec.content, { mode: spec.mode })
+                fs.renameSync(temporaryPath, targetPath)
+                if (spec.mode === 0o600) {
+                    try { fs.chmodSync(targetPath, 0o600) } catch {}
+                }
+            } catch (e) {
+                try { fs.unlinkSync(temporaryPath) } catch {}
+                console.error(`Save module ${moduleName} sync error:`, e.message)
+            }
+        }
+    }
+
+    async writeModulesAsync(modules) {
+        if (runtime !== 'node' || !modules.length) return
+        const dataDir = this.getDataDir()
+        await fs.promises.mkdir(dataDir, { recursive: true })
+        for (const moduleName of modules) {
+            const spec = this.serializeModulePayload(moduleName)
+            if (!spec) continue
+            const targetPath = path.join(dataDir, spec.file)
+            const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
+            const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
+            try {
+                await fs.promises.writeFile(temporaryPath, spec.content, { mode: spec.mode })
+                await fs.promises.rename(temporaryPath, targetPath)
+                if (spec.mode === 0o600) {
+                    await fs.promises.chmod(targetPath, 0o600).catch(() => {})
+                }
+            } catch (e) {
+                await fs.promises.unlink(temporaryPath).catch(() => {})
+                console.error(`Save module ${moduleName} error:`, e.message)
+            }
+        }
+    }
+
+    async flushPendingWrites() {
+        if (runtime !== 'node') return
+        if (this.flushTimer) {
+            clearTimeout(this.flushTimer)
+            this.flushTimer = null
+        }
+        if (this.flushPromise) {
+            await this.flushPromise
+            if (this.dirtyModules.size === 0) return
+        }
+        const run = async () => {
+            while (this.dirtyModules.size > 0) {
+                const batch = [...this.dirtyModules]
+                this.dirtyModules.clear()
+                await this.writeModulesAsync(batch)
+            }
+        }
+        this.flushPromise = run().finally(() => {
+            this.flushPromise = null
+        })
+        await this.flushPromise
+    }
+
+    readJsonFileSafe(filePath, label) {
+        if (!fs.existsSync(filePath)) return { exists: false, data: null, error: null }
+        try {
+            return { exists: true, data: JSON.parse(fs.readFileSync(filePath, 'utf-8')), error: null }
+        } catch (e) {
+            console.error(`Load ${label} error:`, e.message)
+            return { exists: true, data: null, error: e }
+        }
+    }
+
     async loadFromFile() {
         if (runtime !== 'node') return
-        
+        const dataDir = this.getDataDir()
+
         try {
-            const dataDir = this.getDataDir()
             const cookiesPath = path.join(dataDir, COOKIES_FILE)
-            if (fs.existsSync(cookiesPath)) {
-                const data = JSON.parse(fs.readFileSync(cookiesPath, 'utf-8'))
-                this.cookies = new Map(Object.entries(data))
+            const cookiesRes = this.readJsonFileSafe(cookiesPath, COOKIES_FILE)
+            if (cookiesRes.exists && cookiesRes.data && typeof cookiesRes.data === 'object') {
+                this.cookies = new Map(Object.entries(cookiesRes.data))
                 let migrated = false
                 for (const [id, cookie] of this.cookies) {
                     const decrypted = this.decryptCookieValue(cookie?.cookie, id, cookie?.platform)
@@ -395,87 +618,73 @@ class DataStore {
                     this.saveCookiesFile()
                 }
             }
-            
-            const usersPath = path.join(dataDir, USERS_FILE)
-            if (fs.existsSync(usersPath)) {
-                const data = JSON.parse(fs.readFileSync(usersPath, 'utf-8'))
-                this.users = new Map(Object.entries(data))
-            }
-            
-            const logsPath = path.join(dataDir, LOGS_FILE)
-            if (fs.existsSync(logsPath)) {
-                this.logs = JSON.parse(fs.readFileSync(logsPath, 'utf-8'))
-            }
-            
-            const securityPath = path.join(dataDir, SECURITY_FILE)
-            if (fs.existsSync(securityPath)) {
-                const data = JSON.parse(fs.readFileSync(securityPath, 'utf-8'))
-                this.loginAttempts = new Map(Object.entries(data.loginAttempts || {}))
-                this.lockedAccounts = new Map(Object.entries(data.lockedAccounts || {}))
-            }
-            
-            const configPath = path.join(dataDir, CONFIG_FILE)
-            if (fs.existsSync(configPath)) {
-                this.config = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
-            }
-            
-            const monitorLogsPath = path.join(dataDir, MONITOR_LOGS_FILE)
-            if (fs.existsSync(monitorLogsPath)) {
-                this.monitorLogs = JSON.parse(fs.readFileSync(monitorLogsPath, 'utf-8'))
-            }
-
-            const apiLogsPath = path.join(dataDir, API_LOGS_FILE)
-            if (fs.existsSync(apiLogsPath)) {
-                this.apiLogs = JSON.parse(fs.readFileSync(apiLogsPath, 'utf-8'))
-            }
-            
-            const apiTokensPath = path.join(dataDir, API_TOKENS_FILE)
-            if (fs.existsSync(apiTokensPath)) {
-                const data = JSON.parse(fs.readFileSync(apiTokensPath, 'utf-8'))
-                this.apiTokens = new Map(Object.entries(data))
-            }
         } catch (e) {
-            console.error('Load data error:', e.message)
+            console.error('Load cookies error:', e.message)
+        }
+
+        const usersRes = this.readJsonFileSafe(path.join(dataDir, USERS_FILE), USERS_FILE)
+        if (usersRes.error) {
+            this.usersLoadFailed = true
+        } else if (usersRes.exists && usersRes.data && typeof usersRes.data === 'object') {
+            this.users = new Map(Object.entries(usersRes.data))
+        }
+
+        const logsRes = this.readJsonFileSafe(path.join(dataDir, LOGS_FILE), LOGS_FILE)
+        if (Array.isArray(logsRes.data)) {
+            this.logs = logsRes.data.slice(-MAX_LOGS_IN_MEMORY)
+        }
+
+        const securityRes = this.readJsonFileSafe(path.join(dataDir, SECURITY_FILE), SECURITY_FILE)
+        if (securityRes.data && typeof securityRes.data === 'object') {
+            this.loginAttempts = new Map(Object.entries(securityRes.data.loginAttempts || {}))
+            this.lockedAccounts = new Map(Object.entries(securityRes.data.lockedAccounts || {}))
+            this.pruneSecurityMaps()
+        }
+
+        const configRes = this.readJsonFileSafe(path.join(dataDir, CONFIG_FILE), CONFIG_FILE)
+        if (configRes.data && typeof configRes.data === 'object') {
+            this.config = configRes.data
+        }
+
+        const monitorLogsRes = this.readJsonFileSafe(path.join(dataDir, MONITOR_LOGS_FILE), MONITOR_LOGS_FILE)
+        if (Array.isArray(monitorLogsRes.data)) {
+            this.monitorLogs = monitorLogsRes.data.slice(-MAX_MONITOR_LOGS_IN_MEMORY)
+        }
+
+        const apiLogsRes = this.readJsonFileSafe(path.join(dataDir, API_LOGS_FILE), API_LOGS_FILE)
+        if (Array.isArray(apiLogsRes.data)) {
+            this.apiLogs = apiLogsRes.data.slice(-MAX_API_LOGS_IN_MEMORY)
+        }
+
+        const apiTokensRes = this.readJsonFileSafe(path.join(dataDir, API_TOKENS_FILE), API_TOKENS_FILE)
+        if (apiTokensRes.data && typeof apiTokensRes.data === 'object') {
+            this.apiTokens = new Map(Object.entries(apiTokensRes.data))
         }
     }
 
-    async saveToFile() {
+    async saveToFile(modules = null, options = {}) {
         if (runtime !== 'node') return
-        
+        const targetModules = Array.isArray(modules) && modules.length > 0 ? modules : ALL_STORE_MODULES
+        for (const moduleName of targetModules) {
+            this.dirtyModules.add(moduleName)
+        }
+
         try {
-            const dataDir = this.getDataDir()
-            this.saveCookiesFile()
-            
-            const usersPath = path.join(dataDir, USERS_FILE)
-            fs.writeFileSync(usersPath, JSON.stringify(Object.fromEntries(this.users), null, 2))
-            
-            const logsPath = path.join(dataDir, LOGS_FILE)
-            const recentLogs = this.logs.slice(-1000)
-            fs.writeFileSync(logsPath, JSON.stringify(recentLogs, null, 2))
-            
-            const securityPath = path.join(dataDir, SECURITY_FILE)
-            const securityData = {
-                loginAttempts: Object.fromEntries(this.loginAttempts),
-                lockedAccounts: Object.fromEntries(this.lockedAccounts)
+            if (options?.defer) {
+                if (!this.flushTimer) {
+                    this.flushTimer = setTimeout(() => {
+                        this.flushTimer = null
+                        void this.flushPendingWrites()
+                    }, DEFERRED_SAVE_DELAY_MS)
+                    this.flushTimer.unref?.()
+                }
+            } else {
+                await this.flushPendingWrites()
             }
-            fs.writeFileSync(securityPath, JSON.stringify(securityData, null, 2))
-            
-            const configPath = path.join(dataDir, CONFIG_FILE)
-            fs.writeFileSync(configPath, JSON.stringify(this.config, null, 2))
-            
-            const monitorLogsPath = path.join(dataDir, MONITOR_LOGS_FILE)
-            const recentMonitorLogs = this.monitorLogs.slice(-500)
-            fs.writeFileSync(monitorLogsPath, JSON.stringify(recentMonitorLogs, null, 2))
 
-            const apiLogsPath = path.join(dataDir, API_LOGS_FILE)
-            const recentApiLogs = this.apiLogs.slice(-1000)
-            fs.writeFileSync(apiLogsPath, JSON.stringify(recentApiLogs, null, 2))
-            
-            const apiTokensPath = path.join(dataDir, API_TOKENS_FILE)
-            fs.writeFileSync(apiTokensPath, JSON.stringify(Object.fromEntries(this.apiTokens), null, 2))
-
-            if (this.initialized && this.isBackupEnabled() && !this.isBackingUp) {
-                await this.performDailyBackup()
+            const todayKey = formatBackupDate()
+            if (this.initialized && this.isBackupEnabled() && !this.isBackingUp && this.lastBackupDate !== todayKey) {
+                void this.performDailyBackup()
             }
         } catch (e) {
             console.error('Save data error:', e.message)
@@ -560,6 +769,9 @@ class DataStore {
         }
 
         const dateKey = typeof date === 'string' ? date : formatBackupDate(date)
+        if (!force && this.lastBackupDate === dateKey) {
+            return { success: false, skipped: true, reason: 'already_backed_up', date: dateKey }
+        }
         const backupRoot = this.getBackupDir()
         const targetDir = path.join(backupRoot, dateKey)
 
@@ -632,9 +844,12 @@ class DataStore {
             ip: ''
         }
         this.logs.push(log)
+        if (this.logs.length > MAX_LOGS_IN_MEMORY) {
+            this.logs.splice(0, this.logs.length - MAX_LOGS_IN_MEMORY)
+        }
         
         if (this.logs.length % 10 === 0) {
-            await this.saveToFile()
+            await this.saveToFile(['logs'], { defer: true })
         }
         
         return log
@@ -709,7 +924,7 @@ class DataStore {
                         contributionKey: contributionKey || existingCookie.contributionKey,
                         providerName: metadata.providerName || existingCookie.providerName,
                         contributionToken: String(metadata.contributionToken || existingCookie.contributionToken || '').trim(),
-                    }, username, skipValidation)
+                    }, username, skipValidation, { trusted: true })
                     if (updateResult.success) {
                         await this.addLog('cookie_update', `覆盖${platform} Cookie: ${note}`, username)
                     }
@@ -756,7 +971,7 @@ class DataStore {
         
         this.cookies.set(id, cookie)
         await this.addLog('cookie_add', `添加${platform} Cookie: ${note || id}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['cookies', 'logs'])
         
         return { success: true, data: cookie }
     }
@@ -777,7 +992,7 @@ class DataStore {
         
         this.cookies.set(id, cookie)
         await this.addLog('cookie_verify', `验证${cookie.platform} Cookie: ${cookie.note || id} - ${validation.valid ? '有效' : '无效'}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['cookies', 'logs'])
         
         return { 
             success: true, 
@@ -791,24 +1006,29 @@ class DataStore {
         }
     }
 
-    async updateCookie(id, updates, username = 'system', skipValidation = false) {
+    async updateCookie(id, updates, username = 'system', skipValidation = false, options = {}) {
         const cookie = this.cookies.get(id)
         if (!cookie) {
             return { success: false, error: 'Cookie不存在' }
         }
+        const allowedFields = options?.trusted ? ALLOWED_INTERNAL_COOKIE_FIELDS : ALLOWED_PUBLIC_COOKIE_FIELDS
+        const safeUpdates = {}
+        for (const [key, value] of Object.entries(updates || {})) {
+            if (allowedFields.has(key)) safeUpdates[key] = value
+        }
 
-        if (updates.cookie) {
-            const formatValidation = this.validateCookieFormat(cookie.platform, updates.cookie)
+        if (safeUpdates.cookie) {
+            const formatValidation = this.validateCookieFormat(cookie.platform, safeUpdates.cookie)
             if (!formatValidation.valid) {
                 return { success: false, error: formatValidation.error }
             }
 
-            if (!skipValidation && updates.cookie !== cookie.cookie) {
-                const onlineValidation = await validateCookieOnline(cookie.platform, updates.cookie)
-                updates.isValid = onlineValidation.valid
-                updates.validatedAt = Date.now()
-                updates.userInfo = onlineValidation.userInfo
-                updates.validationError = onlineValidation.error
+            if (!skipValidation && safeUpdates.cookie !== cookie.cookie) {
+                const onlineValidation = await validateCookieOnline(cookie.platform, safeUpdates.cookie)
+                safeUpdates.isValid = onlineValidation.valid
+                safeUpdates.validatedAt = Date.now()
+                safeUpdates.userInfo = onlineValidation.userInfo
+                safeUpdates.validationError = onlineValidation.error
 
                 if (!onlineValidation.valid) {
                     return { 
@@ -822,14 +1042,14 @@ class DataStore {
 
         const updatedCookie = {
             ...cookie,
-            ...updates,
-            ...(updates.cookie && updates.cookie !== cookie.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0 } : {}),
+            ...safeUpdates,
+            ...(safeUpdates.cookie && safeUpdates.cookie !== cookie.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0 } : {}),
             updatedAt: Date.now()
         }
         
         this.cookies.set(id, updatedCookie)
         await this.addLog('cookie_update', `更新${cookie.platform} Cookie: ${cookie.note || id}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['cookies', 'logs'])
         
         return { success: true, data: updatedCookie }
     }
@@ -842,7 +1062,7 @@ class DataStore {
 
         this.cookies.delete(id)
         await this.addLog('cookie_delete', `删除${cookie.platform} Cookie: ${cookie.note || id}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['cookies', 'logs'])
         
         return { success: true }
     }
@@ -893,11 +1113,11 @@ class DataStore {
             && !excludedCookies.has(cookie.cookie)
             && cookie.isActive
             && isFmCookieAvailable(cookie)
-            && cookie.userInfo
-            && cookieCanPlayRequirement(cookie, 'VIP')
         )
         if (!candidates.length) return null
-        return candidates[Math.floor(Math.random() * candidates.length)]
+        const vipCandidates = candidates.filter(cookie => cookie.userInfo && cookieCanPlayRequirement(cookie, 'VIP'))
+        const pool = vipCandidates.length ? vipCandidates : candidates
+        return pool[Math.floor(Math.random() * pool.length)]
     }
 
     async recordCookieFmFailure(id) {
@@ -913,14 +1133,14 @@ class DataStore {
         cookie.fmErrorCount = 0
         cookie.fmCooldownUntil = 0
         cookie.fmSuccessCount = (Number(cookie.fmSuccessCount) || 0) + 1
-        await this.saveToFile()
+        await this.saveToFile(['cookies'], { defer: true })
     }
 
     async recordCookieRequestSuccess(id) {
         const cookie = this.cookies.get(id)
         if (!cookie) return
         cookie.requestSuccessCount = (Number(cookie.requestSuccessCount) || 0) + 1
-        await this.saveToFile()
+        await this.saveToFile(['cookies'], { defer: true })
     }
 
     async setFmPriorityCookie(platform, cookieId, operator = 'system') {
@@ -938,7 +1158,7 @@ class DataStore {
         if (id) this.config.fmPriorityCookieIds[platform] = id
         else delete this.config.fmPriorityCookieIds[platform]
         await this.addLog('config_update', `更新${platform} FM 优先账号: ${id || '已清空'}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         return { success: true, data: this.getConfig() }
     }
 
@@ -987,7 +1207,7 @@ class DataStore {
                 cookie.tencentCooldownUntil = Date.now() + TENCENT_SLIDER_COOLDOWN
             }
         }
-        await this.saveToFile()
+        await this.saveToFile(['cookies'], { defer: true })
     }
 
     async recordCookieUrlSuccess(id) {
@@ -997,7 +1217,7 @@ class DataStore {
         cookie.lastFailedSongmid = ''
         cookie.tencentVerificationSongmid = ''
         cookie.tencentCooldownUntil = 0
-        await this.saveToFile()
+        await this.saveToFile(['cookies'], { defer: true })
     }
 
     /**
@@ -1013,7 +1233,7 @@ class DataStore {
         if (!cookie.tencentVerificationSongmid && !cookie.tencentCooldownUntil) return
         cookie.tencentVerificationSongmid = ''
         cookie.tencentCooldownUntil = 0
-        await this.saveToFile()
+        await this.saveToFile(['cookies'])
     }
 
     /**
@@ -1045,7 +1265,28 @@ class DataStore {
         return Math.ceil((lockInfo.lockedUntil - Date.now()) / 1000 / 60)
     }
 
+    pruneSecurityMaps() {
+        const now = Date.now()
+        for (const [account, lockInfo] of this.lockedAccounts) {
+            if (!lockInfo || now > Number(lockInfo.lockedUntil || 0)) {
+                this.lockedAccounts.delete(account)
+                this.loginAttempts.delete(account)
+            }
+        }
+        while (this.loginAttempts.size > MAX_SECURITY_ENTRIES) {
+            const oldest = this.loginAttempts.keys().next().value
+            if (oldest === undefined) break
+            this.loginAttempts.delete(oldest)
+        }
+        while (this.lockedAccounts.size > MAX_SECURITY_ENTRIES) {
+            const oldest = this.lockedAccounts.keys().next().value
+            if (oldest === undefined) break
+            this.lockedAccounts.delete(oldest)
+        }
+    }
+
     recordFailedLogin(username) {
+        this.pruneSecurityMaps()
         const attempts = this.loginAttempts.get(username) || 0
         this.loginAttempts.set(username, attempts + 1)
         
@@ -1056,13 +1297,13 @@ class DataStore {
                 attempts: this.loginAttempts.get(username)
             })
         }
+        void this.saveToFile(['security'], { defer: true })
     }
 
     clearFailedLogins(username) {
-        this.loginAttempts.delete(username)
-        if (this.lockedAccounts.has(username)) {
-            this.lockedAccounts.delete(username)
-        }
+        const hadAttempt = this.loginAttempts.delete(username)
+        const hadLock = this.lockedAccounts.delete(username)
+        if (hadAttempt || hadLock) void this.saveToFile(['security'], { defer: true })
     }
 
     async authenticateUser(username, password) {
@@ -1082,7 +1323,8 @@ class DataStore {
             return { success: false, error: '用户不存在' }
         }
 
-        if (user.password !== this.hashPassword(password)) {
+        const passwordCheck = this.verifyPassword(password, user.password)
+        if (!passwordCheck.valid) {
             this.recordFailedLogin(username)
             const attempts = this.loginAttempts.get(username) || 0
             const remaining = MAX_LOGIN_ATTEMPTS - attempts
@@ -1096,10 +1338,17 @@ class DataStore {
                 }
             }
         }
+        if (passwordCheck.needsRehash) {
+            user.password = this.hashPassword(password)
+        }
 
         this.clearFailedLogins(username)
 
         if (user.twoFactorEnabled) {
+            if (passwordCheck.needsRehash) {
+                this.users.set(username, user)
+                await this.saveToFile(['users'])
+            }
             return {
                 success: true,
                 require2FA: true,
@@ -1110,13 +1359,14 @@ class DataStore {
             }
         }
 
-        const token = this.generateId()
+        const token = this.generateSessionToken()
         user.token = token
+        user.tokenExpiresAt = Date.now() + SESSION_TOKEN_TTL_MS
         user.lastLogin = Date.now()
         this.users.set(username, user)
         
         await this.addLog('user_login', `用户登录: ${username}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
         
         return { 
             success: true, 
@@ -1129,6 +1379,15 @@ class DataStore {
     }
 
     async verify2FALogin(username, code) {
+        if (this.isAccountLocked(username)) {
+            const remaining = this.getLockRemainingTime(username)
+            return {
+                success: false,
+                error: `账户已被锁定，请在 ${remaining} 分钟后重试`,
+                locked: true,
+                remainingMinutes: remaining
+            }
+        }
         const user = this.users.get(username)
         if (!user || !user.twoFactorEnabled) {
             return { success: false, error: '2FA未启用' }
@@ -1141,13 +1400,14 @@ class DataStore {
 
         this.clearFailedLogins(username)
 
-        const token = this.generateId()
+        const token = this.generateSessionToken()
         user.token = token
+        user.tokenExpiresAt = Date.now() + SESSION_TOKEN_TTL_MS
         user.lastLogin = Date.now()
         this.users.set(username, user)
 
         await this.addLog('user_login', `用户登录(2FA): ${username}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
 
         return {
             success: true,
@@ -1208,7 +1468,7 @@ class DataStore {
         this.users.set(username, user)
 
         await this.addLog('2fa_enable', `启用双因素认证: ${username}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
 
         return { success: true }
     }
@@ -1219,7 +1479,7 @@ class DataStore {
             return { success: false, error: '用户不存在' }
         }
 
-        if (user.password !== this.hashPassword(password)) {
+        if (!this.verifyPassword(password, user.password).valid) {
             return { success: false, error: '密码错误' }
         }
 
@@ -1229,7 +1489,7 @@ class DataStore {
         this.users.set(username, user)
 
         await this.addLog('2fa_disable', `禁用双因素认证: ${username}`, username)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
 
         return { success: true }
     }
@@ -1262,16 +1522,25 @@ class DataStore {
         const user = this.users.get(username)
         if (user) {
             delete user.token
+            delete user.tokenExpiresAt
             this.users.set(username, user)
             await this.addLog('user_logout', `用户登出: ${username}`, username)
-            await this.saveToFile()
+            await this.saveToFile(['users', 'logs'])
         }
         return { success: true }
     }
 
     validateToken(username, token) {
         const user = this.users.get(username)
-        return user && user.token === token
+        if (!user || !user.token || !token) return false
+        if (user.tokenExpiresAt && Date.now() > Number(user.tokenExpiresAt)) {
+            delete user.token
+            delete user.tokenExpiresAt
+            this.users.set(username, user)
+            void this.saveToFile(['users'], { defer: true })
+            return false
+        }
+        return safeEqualString(user.token, String(token))
     }
 
     async addUser(userData, operator = 'system') {
@@ -1289,51 +1558,85 @@ class DataStore {
         
         this.users.set(userData.username, user)
         await this.addLog('user_add', `添加用户: ${userData.username}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
         
         return { success: true, data: { username: user.username, role: user.role } }
     }
 
-    async updateUser(username, updates, operator = 'system') {
+    async updateUser(username, updates, operator = 'system', options = {}) {
         const user = this.users.get(username)
         if (!user) {
             return { success: false, error: '用户不存在' }
         }
+        const safeUpdates = {}
+        if (typeof updates?.newUsername === 'string' && updates.newUsername.trim()) {
+            safeUpdates.newUsername = updates.newUsername.trim()
+        }
+        if (typeof updates?.password === 'string' && updates.password.length > 0) {
+            safeUpdates.password = updates.password
+        }
+        if (options?.allowRoleChange !== false && (updates?.role === 'admin' || updates?.role === 'user')) {
+            safeUpdates.role = updates.role
+        }
+        const passwordChanged = Boolean(safeUpdates.password)
+        const roleChanged = Boolean(safeUpdates.role && safeUpdates.role !== user.role)
 
-        if (updates.newUsername && updates.newUsername !== username) {
-            if (this.users.has(updates.newUsername)) {
+        if (safeUpdates.newUsername && safeUpdates.newUsername !== username) {
+            if (this.users.has(safeUpdates.newUsername)) {
                 return { success: false, error: '新用户名已存在' }
             }
             
-            const newUser = { ...user, username: updates.newUsername }
+            const newUser = { ...user, username: safeUpdates.newUsername }
             this.users.delete(username)
-            this.users.set(updates.newUsername, newUser)
+            this.users.set(safeUpdates.newUsername, newUser)
             
-            if (updates.password) {
-                newUser.password = this.hashPassword(updates.password)
+            if (safeUpdates.password) {
+                newUser.password = this.hashPassword(safeUpdates.password)
             }
-            if (updates.role) {
-                newUser.role = updates.role
+            if (safeUpdates.role) {
+                newUser.role = safeUpdates.role
+            }
+            let nextToken
+            if (passwordChanged || roleChanged) {
+                if (options?.issueSessionToken) {
+                    nextToken = this.generateSessionToken()
+                    newUser.token = nextToken
+                    newUser.tokenExpiresAt = Date.now() + SESSION_TOKEN_TTL_MS
+                } else {
+                    delete newUser.token
+                    delete newUser.tokenExpiresAt
+                }
             }
             
-            await this.addLog('user_update', `更新用户: ${username} -> ${updates.newUsername}`, operator)
-            await this.saveToFile()
+            await this.addLog('user_update', `更新用户: ${username} -> ${safeUpdates.newUsername}`, operator)
+            await this.saveToFile(['users', 'logs'])
             
-            return { success: true, data: { username: updates.newUsername, role: newUser.role, renamed: true } }
+            return { success: true, data: { username: safeUpdates.newUsername, role: newUser.role, renamed: true, ...(nextToken ? { token: nextToken } : {}) } }
         }
 
-        if (updates.password) {
-            user.password = this.hashPassword(updates.password)
+        if (safeUpdates.password) {
+            user.password = this.hashPassword(safeUpdates.password)
         }
-        if (updates.role) {
-            user.role = updates.role
+        if (safeUpdates.role) {
+            user.role = safeUpdates.role
+        }
+        let nextToken
+        if (passwordChanged || roleChanged) {
+            if (options?.issueSessionToken) {
+                nextToken = this.generateSessionToken()
+                user.token = nextToken
+                user.tokenExpiresAt = Date.now() + SESSION_TOKEN_TTL_MS
+            } else {
+                delete user.token
+                delete user.tokenExpiresAt
+            }
         }
         
         this.users.set(username, user)
         await this.addLog('user_update', `更新用户: ${username}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
         
-        return { success: true, data: { username: user.username, role: user.role } }
+        return { success: true, data: { username: user.username, role: user.role, ...(nextToken ? { token: nextToken } : {}) } }
     }
 
     async deleteUser(username, operator = 'system') {
@@ -1347,7 +1650,7 @@ class DataStore {
 
         this.users.delete(username)
         await this.addLog('user_delete', `删除用户: ${username}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['users', 'logs'])
         
         return { success: true }
     }
@@ -1382,7 +1685,7 @@ class DataStore {
 
         this.config.adminPath = sanitizedPath
         await this.addLog('config_update', `修改管理后台路径: ${sanitizedPath}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         
         return { success: true, data: { adminPath: sanitizedPath } }
     }
@@ -1409,7 +1712,7 @@ class DataStore {
         if (typeof enabled !== 'boolean') return { success: false, error: '数据备份开关必须是布尔值' }
         this.config.backupEnabled = enabled
         await this.addLog('config_update', `${enabled ? '开启' : '关闭'}每日数据备份`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         this.syncBackupSchedule()
         return { success: true, data: { backupEnabled: enabled } }
     }
@@ -1422,7 +1725,7 @@ class DataStore {
         if (typeof enabled !== 'boolean') return { success: false, error: 'OpenMusic 授权开关必须是布尔值' }
         this.config.openmusicAuthEnabled = enabled
         await this.addLog('config_update', `${enabled ? '开启' : '关闭'} OpenMusic 授权校验`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         return { success: true, data: { openmusicAuthEnabled: enabled } }
     }
 
@@ -1435,7 +1738,7 @@ class DataStore {
         if (value && !/^https?:\/\//i.test(value)) return { success: false, error: '签名接口地址必须是 http 或 https URL' }
         this.config.qishuiSignerUrl = value || null
         await this.addLog('config_update', `更新汽水签名接口地址: ${value || '已清空'}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         return { success: true, data: { qishuiSignerUrl: value || null } }
     }
     getLoudnessServiceUrl() {
@@ -1447,7 +1750,7 @@ class DataStore {
         if (value && !/^https?:\/\//i.test(value)) return { success: false, error: '响度服务地址必须是 http 或 https URL' }
         this.config.loudnessServiceUrl = value || null
         await this.addLog('config_update', `更新响度辅助服务地址: ${value || '已清空'}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         return { success: true, data: { loudnessServiceUrl: value || null } }
     }
     getWebhookConfig() {
@@ -1498,7 +1801,7 @@ class DataStore {
         }
         
         await this.addLog('webhook_update', `更新Webhook配置`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         
         return { success: true, data: this.getWebhookConfig() }
     }
@@ -1506,7 +1809,8 @@ class DataStore {
     isValidWebhookUrl(url) {
         try {
             const parsed = new URL(url)
-            return ['http:', 'https:'].includes(parsed.protocol)
+            if (!['http:', 'https:'].includes(parsed.protocol)) return false
+            return !isPrivateOrMetadataHost(parsed.hostname)
         } catch {
             return false
         }
@@ -1535,7 +1839,7 @@ class DataStore {
         }
         
         await this.addLog('monitor_update', `更新监测配置: 启用=${this.config.monitorEnabled}, 间隔=${this.config.monitorInterval}分钟`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['config', 'logs'])
         
         return { success: true, data: this.getMonitorConfig() }
     }
@@ -1548,9 +1852,12 @@ class DataStore {
         }
         
         this.monitorLogs.push(log)
+        if (this.monitorLogs.length > MAX_MONITOR_LOGS_IN_MEMORY) {
+            this.monitorLogs.splice(0, this.monitorLogs.length - MAX_MONITOR_LOGS_IN_MEMORY)
+        }
         
         if (this.monitorLogs.length % 10 === 0) {
-            await this.saveToFile()
+            await this.saveToFile(['monitorLogs'], { defer: true })
         }
         
         return log
@@ -1572,19 +1879,25 @@ class DataStore {
         }
         const canDeduplicate = Boolean(log.platform && log.cookieId && log.error)
         if (canDeduplicate) {
-            const duplicate = this.apiLogs.find(existing =>
-                existing.platform === log.platform
-                && existing.cookieId === log.cookieId
-                && existing.path === log.path
-                && existing.status === log.status
-                && existing.code === log.code
-                && existing.error === log.error
-                && log.timestamp - Number(existing.timestamp || 0) <= API_LOG_DEDUPE_WINDOW_MS
-            )
-            if (duplicate) return duplicate
+            const dedupeKey = `${log.platform}\0${log.cookieId}\0${log.path || ''}\0${log.status || ''}\0${log.code || ''}\0${log.error}`
+            const cached = this.apiLogDedupeIndex.get(dedupeKey)
+            if (cached && log.timestamp - Number(cached.timestamp || 0) <= API_LOG_DEDUPE_WINDOW_MS && this.apiLogs.includes(cached)) {
+                return cached
+            }
+            this.apiLogDedupeIndex.set(dedupeKey, log)
+            if (this.apiLogDedupeIndex.size > MAX_API_LOGS_IN_MEMORY) {
+                for (const [key, entry] of this.apiLogDedupeIndex) {
+                    if (log.timestamp - Number(entry.timestamp || 0) > API_LOG_DEDUPE_WINDOW_MS) {
+                        this.apiLogDedupeIndex.delete(key)
+                    }
+                }
+            }
         }
         this.apiLogs.push(log)
-        await this.saveToFile()
+        if (this.apiLogs.length > MAX_API_LOGS_IN_MEMORY) {
+            this.apiLogs.splice(0, this.apiLogs.length - MAX_API_LOGS_IN_MEMORY)
+        }
+        await this.saveToFile(['apiLogs'], { defer: true })
         return log
     }
 
@@ -1614,7 +1927,7 @@ class DataStore {
         
         this.apiTokens.set(id, tokenData)
         await this.addLog('api_token_create', `创建API Token: ${name}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['apiTokens', 'logs'])
         
         return { success: true, data: tokenData }
     }
@@ -1638,13 +1951,21 @@ class DataStore {
     }
 
     validateApiToken(token) {
+        if (typeof token !== 'string' || !token) return { valid: false }
+        let matchedId = null
+        let matchedData = null
         for (const [id, tokenData] of this.apiTokens) {
-            if (tokenData.token === token) {
-                tokenData.lastUsedAt = Date.now()
-                tokenData.usageCount = (tokenData.usageCount || 0) + 1
-                this.apiTokens.set(id, tokenData)
-                return { valid: true, tokenData }
+            if (safeEqualString(tokenData.token, token)) {
+                matchedId = id
+                matchedData = tokenData
             }
+        }
+        if (matchedData) {
+            matchedData.lastUsedAt = Date.now()
+            matchedData.usageCount = (matchedData.usageCount || 0) + 1
+            this.apiTokens.set(matchedId, matchedData)
+            void this.saveToFile(['apiTokens'], { defer: true })
+            return { valid: true, tokenData: matchedData }
         }
         return { valid: false }
     }
@@ -1657,7 +1978,7 @@ class DataStore {
         
         this.apiTokens.delete(id)
         await this.addLog('api_token_delete', `删除API Token: ${tokenData.name}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['apiTokens', 'logs'])
         
         return { success: true }
     }
@@ -1677,7 +1998,7 @@ class DataStore {
         
         this.apiTokens.set(id, tokenData)
         await this.addLog('api_token_update', `更新API Token: ${tokenData.name}`, operator)
-        await this.saveToFile()
+        await this.saveToFile(['apiTokens', 'logs'])
         
         return { success: true, data: tokenData }
     }

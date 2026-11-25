@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { get_song_url, getTencentVerification } from './song.js'
+import { clearTencentTrackFileCache, get_song_url, getTencentVerification } from './song.js'
 
 afterEach(() => {
+    clearTencentTrackFileCache()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
 })
@@ -99,4 +100,20 @@ it('logs only safe response fields when explicitly probing verification', async 
         hasPurl: false, hasValidUrl: true, verificationRequired: true, hasPendingVerification: false,
     }))
     expect(JSON.stringify(warn.mock.calls)).not.toContain('PRIVATE_')
+})
+
+it('caches track file metadata across calls for the same songmid', async () => {
+    const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ json: async () => ({ songinfo: { data: { track_info: { file: { media_mid: 'cached-media', size_128mp3: 1024 } } } } }) })
+        .mockResolvedValueOnce({ json: async () => ({ req_0: { data: { sip: ['https://stream.qq.com/'], midurlinfo: [{ result: 0, purl: 'first.mp3' }] } } }) })
+        .mockResolvedValueOnce({ status: 206, body: { cancel: vi.fn().mockResolvedValue() } })
+        .mockResolvedValueOnce({ json: async () => ({ req_0: { data: { sip: ['https://stream.qq.com/'], midurlinfo: [{ result: 0, purl: 'second.mp3' }] } } }) })
+        .mockResolvedValueOnce({ status: 206, body: { cancel: vi.fn().mockResolvedValue() } })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const first = await get_song_url('cached-song', 'uin=1', { quality: 'standard' })
+    const second = await get_song_url('cached-song', 'uin=2', { quality: 'standard' })
+    expect(first.url).toBe('https://stream.qq.com/first.mp3')
+    expect(second.url).toBe('https://stream.qq.com/second.mp3')
+    expect(fetchMock).toHaveBeenCalledTimes(5)
 })

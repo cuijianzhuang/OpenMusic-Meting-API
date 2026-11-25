@@ -1,6 +1,64 @@
 import store from './store.js'
 import { validateCookie } from './cookie-validator.js'
 import { refreshTencentCookie, refreshTencentCookieByRefreshToken } from '../providers/tencent/refresh.js'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import net from 'node:net'
+
+const isPrivateIp = (ip) => {
+    const addr = String(ip || '').trim().toLowerCase()
+    if (!addr) return true
+    if (addr.startsWith('169.254.') || addr.startsWith('::ffff:169.254.')) return true
+    if (process.env.ALLOW_PRIVATE_WEBHOOK === '1') return false
+    if (net.isIPv4(addr)) {
+        const [a, b] = addr.split('.').map(Number)
+        return a === 0 || a === 10 || a === 127
+            || (a === 172 && b >= 16 && b <= 31)
+            || (a === 192 && b === 168)
+            || (a === 100 && b >= 64 && b <= 127)
+            || a >= 224
+    }
+    if (net.isIPv6(addr)) {
+        if (addr === '::1' || addr === '::') return true
+        if (addr.startsWith('::ffff:')) return isPrivateIp(addr.slice(7))
+        return /^(fc|fd|fe[89ab]|ff)/i.test(addr)
+    }
+    return true
+}
+
+const assertSafeWebhookUrl = async (rawUrl) => {
+    if (!store.isValidWebhookUrl(rawUrl)) {
+        throw new Error('Webhook 地址不受支持或指向内网/保留地址')
+    }
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.replace(/^\[|\]$/g, '')
+    if (net.isIP(host)) {
+        if (isPrivateIp(host)) throw new Error('Webhook 目标 IP 不允许访问')
+        return
+    }
+    const records = await dnsLookup(host, { all: true })
+    if (!records.length || records.some(record => isPrivateIp(record.address))) {
+        throw new Error('Webhook 域名解析到受限内网或保留地址')
+    }
+}
+
+const applyTemplateValues = (node, replacements) => {
+    if (typeof node === 'string') {
+        return node.replace(/\{\{(\w+)\}\}/g, (match, key) => (
+            replacements[key] !== undefined ? String(replacements[key]) : match
+        ))
+    }
+    if (Array.isArray(node)) {
+        return node.map(item => applyTemplateValues(item, replacements))
+    }
+    if (node && typeof node === 'object') {
+        const result = {}
+        for (const [key, value] of Object.entries(node)) {
+            result[key] = applyTemplateValues(value, replacements)
+        }
+        return result
+    }
+    return node
+}
 const getPlatformName = (platform) => ({
     netease: '网易云音乐',
     tencent: 'QQ音乐',
@@ -15,6 +73,7 @@ class CookieMonitor {
     constructor() {
         this.timer = null
         this.isRunning = false
+        this.isChecking = false
         this.lastCheckTime = null
         this.checkCount = 0
         this.errorCount = 0
@@ -63,9 +122,11 @@ class CookieMonitor {
         }, intervalMs)
     }
 
-    async performCheck() {
-        if (!this.isRunning) return
+    async performCheck({ manual = false } = {}) {
+        if (!manual && !this.isRunning) return { executed: false, reason: 'stopped' }
+        if (this.isChecking) return { executed: false, reason: 'in_progress' }
 
+        this.isChecking = true
         this.lastCheckTime = Date.now()
         this.checkCount++
 
@@ -86,6 +147,7 @@ class CookieMonitor {
             })
 
             console.log(`[CookieMonitor] 检查完成，共检查 ${activeCookies.length} 个Cookie`)
+            return { executed: true, totalChecked: activeCookies.length }
         } catch (error) {
             this.errorCount++
             console.error('[CookieMonitor] 检查出错:', error.message)
@@ -95,6 +157,9 @@ class CookieMonitor {
                 error: error.message,
                 checkCount: this.checkCount
             })
+            return { executed: true, error: error.message }
+        } finally {
+            this.isChecking = false
         }
     }
 
@@ -121,7 +186,7 @@ class CookieMonitor {
                         validatedAt: Date.now(),
                         userInfo: result.userInfo,
                         validationError: result.error
-                    }, 'monitor', true)
+                    }, 'monitor', true, { trusted: true })
                     return { valid: nowValid, changed: wasValid !== nowValid, refreshed: true }
                 }
             }
@@ -145,7 +210,7 @@ class CookieMonitor {
                 validatedAt: Date.now(),
                 userInfo: result.userInfo,
                 validationError: result.error
-            }, 'monitor', true)
+            }, 'monitor', true, { trusted: true })
 
             return { valid: nowValid, changed: wasValid !== nowValid }
         } catch (error) {
@@ -259,7 +324,7 @@ class CookieMonitor {
                     updateData.refreshToken = refreshToken
                 }
 
-                await store.updateCookie(cookie.id, updateData, 'monitor', true)
+                await store.updateCookie(cookie.id, updateData, 'monitor', true, { trusted: true })
 
                 await store.addMonitorLog({
                     type: 'cookie_refreshed',
@@ -311,12 +376,12 @@ class CookieMonitor {
         return cookies
     }
 
-    async sendWebhookNotification(data) {
+    async sendWebhookNotification(data, { allowDisabled = false } = {}) {
         const webhookConfig = store.getWebhookConfig()
         
-        if (!webhookConfig.enabled || !webhookConfig.url) {
+        if ((!allowDisabled && !webhookConfig.enabled) || !webhookConfig.url) {
             console.log('[CookieMonitor] Webhook未配置或未启用，跳过通知')
-            return { sent: false, reason: 'webhook_not_configured' }
+            return { sent: false, reason: 'webhook_not_configured', error: 'Webhook未配置或未启用' }
         }
 
         const defaultBody = {
@@ -331,16 +396,12 @@ class CookieMonitor {
                 const template = JSON.parse(webhookConfig.bodyTemplate)
                 const replacements = {
                     title: data.title || '',
-                    message: (data.message || '').replace(/\n/g, '\\n'),
+                    message: data.message || '',
                     priority: String(data.priority || 5),
                     event: data.event || '',
                     time: new Date().toLocaleString('zh-CN')
                 }
-                body = JSON.parse(
-                    JSON.stringify(template).replace(/\{\{(\w+)\}\}/g, (match, key) => {
-                        return replacements[key] !== undefined ? replacements[key] : match
-                    })
-                )
+                body = applyTemplateValues(template, replacements)
             } catch {
                 body = defaultBody
             }
@@ -365,13 +426,17 @@ class CookieMonitor {
         }
 
         try {
+            await assertSafeWebhookUrl(webhookConfig.url)
             const response = await fetch(webhookConfig.url, {
                 method: 'POST',
                 headers: headers,
-                body: bodyStr
+                body: bodyStr,
+                redirect: 'manual',
+                signal: AbortSignal.timeout(10_000),
             })
 
             const success = response.ok
+            await response.body?.cancel?.().catch(() => {})
 
             await store.addMonitorLog({
                 type: 'webhook_sent',
@@ -405,7 +470,7 @@ class CookieMonitor {
         const webhookConfig = store.getWebhookConfig()
         
         if (!webhookConfig.url) {
-            return { success: false, error: 'Webhook URL未配置' }
+            return { sent: false, success: false, error: 'Webhook URL未配置' }
         }
 
         const testData = {
@@ -414,7 +479,7 @@ class CookieMonitor {
             priority: 5
         }
 
-        return await this.sendWebhookNotification(testData)
+        return await this.sendWebhookNotification(testData, { allowDisabled: true })
     }
 
     getStatus() {
@@ -434,14 +499,14 @@ class CookieMonitor {
     }
 
     async checkNow() {
-        if (!this.isRunning) {
-            const config = store.getMonitorConfig()
-            if (!config.enabled) {
-                return { success: false, error: '监测服务未启用' }
-            }
+        if (this.isChecking) {
+            return { success: false, error: '正在执行检查，请稍后再试' }
         }
 
-        await this.performCheck()
+        const result = await this.performCheck({ manual: true })
+        if (result?.error) {
+            return { success: false, error: result.error }
+        }
         return { success: true }
     }
 }

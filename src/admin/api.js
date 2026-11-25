@@ -108,6 +108,19 @@ export const adminRoutes = (app) => {
     app.get('/admin/check', authMiddleware, async (c) => {
         const username = c.get('username')
         const user = store.users.get(username)
+        if (!user) {
+            if (c.get('isApiToken')) {
+                return c.json({
+                    success: true,
+                    data: {
+                        username: username || 'api',
+                        role: 'admin',
+                        isApiToken: true,
+                    }
+                })
+            }
+            return c.json({ success: false, error: '用户不存在或会话已失效' }, 401)
+        }
         return c.json({ 
             success: true, 
             data: { 
@@ -117,7 +130,7 @@ export const adminRoutes = (app) => {
         })
     })
 
-    app.get('/admin/cookies', authMiddleware, async (c) => {
+    app.get('/admin/cookies', authMiddleware, adminMiddleware, async (c) => {
         const platform = c.req.query('platform')
         const cookies = store.getCookies(platform).map(formatCookieForDisplay)
         return c.json({ success: true, data: cookies })
@@ -214,7 +227,7 @@ export const adminRoutes = (app) => {
         const songmid = pending?.songmid || cookie.tencentVerificationSongmid || cookie.lastFailedSongmid
         if (!songmid) return c.json({ success: false, error: '请输入歌曲 ID 并先打开滑块验证' }, 400)
         try {
-            const data = await get_song_url(songmid, cookie.cookie, { quality: 'standard' })
+            const data = await get_song_url(songmid, cookie.cookie, { quality: 'standard', bypassTrackCache: true })
             if (data?.url) {
                 await store.recordCookieUrlSuccess(cookie.id)
                 await closeTencentVerification(cookie.id)
@@ -225,7 +238,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.get('/admin/cookies/:id', authMiddleware, async (c) => {
+    app.get('/admin/cookies/:id', authMiddleware, adminMiddleware, async (c) => {
         const id = c.req.param('id')
         const cookie = store.getCookie(id)
         
@@ -236,7 +249,7 @@ export const adminRoutes = (app) => {
         return c.json({ success: true, data: formatCookieForDisplay(cookie) })
     })
 
-    app.post('/admin/cookies', authMiddleware, async (c) => {
+    app.post('/admin/cookies', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const { platform, cookie, note, skipValidation } = body
         const username = c.get('username')
@@ -250,11 +263,15 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.put('/admin/cookies/:id', authMiddleware, async (c) => {
+    app.put('/admin/cookies/:id', authMiddleware, adminMiddleware, async (c) => {
         const id = c.req.param('id')
         const body = await c.req.json()
         const username = c.get('username')
-        const { skipValidation, ...updates } = body
+        const { skipValidation, cookie, note, isActive } = body || {}
+        const updates = {}
+        if (cookie !== undefined) updates.cookie = cookie
+        if (note !== undefined) updates.note = note
+        if (isActive !== undefined) updates.isActive = Boolean(isActive)
         
         const result = await store.updateCookie(id, updates, username, skipValidation)
         
@@ -265,7 +282,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.delete('/admin/cookies/:id', authMiddleware, async (c) => {
+    app.delete('/admin/cookies/:id', authMiddleware, adminMiddleware, async (c) => {
         const id = c.req.param('id')
         const username = c.get('username')
         
@@ -278,7 +295,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.post('/admin/cookies/:id/verify', authMiddleware, async (c) => {
+    app.post('/admin/cookies/:id/verify', authMiddleware, adminMiddleware, async (c) => {
         const id = c.req.param('id')
         const username = c.get('username')
         
@@ -291,7 +308,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.post('/admin/cookies/:id/refresh', authMiddleware, async (c) => {
+    app.post('/admin/cookies/:id/refresh', authMiddleware, adminMiddleware, async (c) => {
         const id = c.req.param('id')
         const cookie = store.getCookie(id)
         if (!cookie) {
@@ -315,7 +332,7 @@ export const adminRoutes = (app) => {
         }, 400)
     })
 
-    app.post('/admin/cookies/validate', authMiddleware, async (c) => {
+    app.post('/admin/cookies/validate', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const { platform, cookie } = body
         
@@ -327,7 +344,7 @@ export const adminRoutes = (app) => {
         return c.json({ success: true, data: result })
     })
 
-    app.post('/admin/qr/create', authMiddleware, async (c) => {
+    app.post('/admin/qr/create', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const platform = String(body.platform || '').trim().toLowerCase()
         try {
@@ -395,7 +412,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.post('/admin/qr/check', authMiddleware, async (c) => {
+    app.post('/admin/qr/check', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const platform = String(body.platform || '').trim().toLowerCase()
         try {
@@ -605,8 +622,17 @@ export const adminRoutes = (app) => {
         const targetUsername = c.req.param('username')
         const body = await c.req.json()
         const operator = c.get('username')
+        const safeBody = {}
+        if (body?.newUsername !== undefined) safeBody.newUsername = body.newUsername
+        if (body?.password !== undefined) safeBody.password = body.password
+        if (body?.role !== undefined) {
+            if (!['admin', 'user'].includes(body.role)) {
+                return c.json({ success: false, error: '无效的角色类型' }, 400)
+            }
+            safeBody.role = body.role
+        }
         
-        const result = await store.updateUser(targetUsername, body, operator)
+        const result = await store.updateUser(targetUsername, safeBody, operator, { allowRoleChange: true })
         
         if (result.success) {
             return c.json(result)
@@ -616,10 +642,28 @@ export const adminRoutes = (app) => {
     })
 
     app.put('/admin/profile', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) {
+            return c.json({ success: false, error: 'API Token 不支持修改个人资料' }, 400)
+        }
         const currentUsername = c.get('username')
-        const body = await c.req.json()
+        const body = await c.req.json() || {}
+        const user = store.users.get(currentUsername)
+        if (!user) {
+            return c.json({ success: false, error: '用户不存在' }, 404)
+        }
+        const safeUpdates = {}
+        if (body.newUsername !== undefined) safeUpdates.newUsername = body.newUsername
+        if (body.password !== undefined) {
+            if (!body.oldPassword || !store.verifyPassword(body.oldPassword, user.password).valid) {
+                return c.json({ success: false, error: '修改密码需要验证正确的旧密码' }, 400)
+            }
+            safeUpdates.password = body.password
+        }
         
-        const result = await store.updateUser(currentUsername, body, currentUsername)
+        const result = await store.updateUser(currentUsername, safeUpdates, currentUsername, {
+            allowRoleChange: false,
+            issueSessionToken: Boolean(safeUpdates.password),
+        })
         
         if (result.success) {
             return c.json(result)
@@ -641,7 +685,7 @@ export const adminRoutes = (app) => {
         }
     })
 
-    app.get('/admin/logs', authMiddleware, async (c) => {
+    app.get('/admin/logs', authMiddleware, adminMiddleware, async (c) => {
         const limit = parseInt(c.req.query('limit') || '100')
         const offset = parseInt(c.req.query('offset') || '0')
         const logs = store.getLogs(limit, offset)
@@ -649,6 +693,9 @@ export const adminRoutes = (app) => {
     })
 
     app.put('/admin/password', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) {
+            return c.json({ success: false, error: 'API Token 不支持修改登录密码' }, 400)
+        }
         const body = await c.req.json()
         const { oldPassword, newPassword } = body
         const username = c.get('username')
@@ -658,11 +705,17 @@ export const adminRoutes = (app) => {
         }
         
         const user = store.users.get(username)
-        if (user.password !== store.hashPassword(oldPassword)) {
+        if (!user) {
+            return c.json({ success: false, error: '用户不存在' }, 404)
+        }
+        if (!store.verifyPassword(oldPassword, user.password).valid) {
             return c.json({ success: false, error: '旧密码错误' }, 400)
         }
         
-        const result = await store.updateUser(username, { password: newPassword }, username)
+        const result = await store.updateUser(username, { password: newPassword }, username, {
+            allowRoleChange: false,
+            issueSessionToken: true,
+        })
         return c.json(result)
     })
 

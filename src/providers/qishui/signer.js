@@ -12,24 +12,46 @@ const MIME = {
 
 let browserPromise
 let assetServerPromise
+let cachedBdmsScript = null
 const pages = new Map()
+
+const readBdmsScript = () => {
+    if (!cachedBdmsScript) {
+        cachedBdmsScript = fs.readFileSync(path.join(SECURITY_DIR, 'bdms.js'))
+    }
+    return cachedBdmsScript
+}
+
+let shutdownHookRegistered = false
+const registerShutdownHook = () => {
+    if (shutdownHookRegistered) return
+    shutdownHookRegistered = true
+    const cleanup = () => {
+        const pending = browserPromise
+        browserPromise = null
+        if (pending) pending.then(browser => browser.close().catch(() => {})).catch(() => {})
+    }
+    process.once('SIGTERM', cleanup)
+    process.once('SIGINT', cleanup)
+}
 
 const closeBrowserWhenIdle = async () => {
     if (pages.size > 0) return
     const pendingBrowser = browserPromise
-    browserPromise = null
     if (pendingBrowser) {
+        browserPromise = null
         try {
             const browser = await pendingBrowser
-            await browser.close()
+            if (pages.size === 0) await browser.close()
         } catch {}
     }
     if (pages.size === 0 && assetServerPromise) {
-        try {
-            const { server } = await assetServerPromise
-            await new Promise(resolve => server.close(() => resolve()))
-        } catch {}
+        const pendingServer = assetServerPromise
         assetServerPromise = null
+        try {
+            const { server } = await pendingServer
+            if (pages.size === 0) await new Promise(resolve => server.close(() => resolve()))
+        } catch {}
     }
 }
 
@@ -74,7 +96,8 @@ const getBrowser = async () => {
     if (browserPromise) return browserPromise
     const executablePath = findExecutable()
     if (!executablePath) throw new Error('未找到 Chrome/Chromium，请安装 chromium 或设置 QISHUI_CHROMIUM_PATH')
-    browserPromise = puppeteer.launch({
+    registerShutdownHook()
+    const launched = puppeteer.launch({
         executablePath,
         headless: true,
         args: [
@@ -94,10 +117,17 @@ const getBrowser = async () => {
             '--disable-features=IsolateOrigins,site-per-process,BlockThirdPartyCookies,ThirdPartyStoragePartitioning',
             '--disable-third-party-cookies',
         ],
+    }).then(browser => {
+        browser.once?.('disconnected', () => {
+            if (browserPromise === launched) browserPromise = null
+            pages.clear()
+        })
+        return browser
     }).catch(error => {
-        browserPromise = null
+        if (browserPromise === launched) browserPromise = null
         throw error
     })
+    browserPromise = launched
     return browserPromise
 }
 
@@ -123,7 +153,7 @@ const getPage = async (sessionKey) => {
                     request.respond({
                         status: 200,
                         contentType: 'text/javascript; charset=utf-8',
-                        body: fs.readFileSync(path.join(SECURITY_DIR, 'bdms.js')),
+                        body: readBdmsScript(),
                     }).catch(() => {})
                     return
                 }

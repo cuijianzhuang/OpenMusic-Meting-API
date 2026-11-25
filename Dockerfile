@@ -1,10 +1,10 @@
-FROM node:23-alpine3.20 AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY . .
 
-FROM node:23-alpine3.20
+FROM node:22-alpine
 WORKDIR /app
 
 ARG UID=1010
@@ -29,5 +29,8 @@ RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 EXPOSE ${PORT}
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${PORT}/" >/dev/null 2>&1 || exit 1
 
 CMD ["node", "/app/node.js"]

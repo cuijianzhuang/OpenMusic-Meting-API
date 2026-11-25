@@ -16,6 +16,22 @@ const UA =
 
 /** key -> { phase: 'waiting'|'scanned'|'confirmed'|'expired', result?, inflight? } */
 const neteaseQrSessions = new Map()
+const NETEASE_QR_TTL_MS = 10 * 60 * 1000
+const NETEASE_QR_MAX_SESSIONS = 500
+
+const pruneNeteaseQrSessions = () => {
+    const now = Date.now()
+    for (const [key, session] of neteaseQrSessions) {
+        if (now - Number(session.createdAt || 0) > NETEASE_QR_TTL_MS) {
+            neteaseQrSessions.delete(key)
+        }
+    }
+    while (neteaseQrSessions.size > NETEASE_QR_MAX_SESSIONS) {
+        const oldest = neteaseQrSessions.keys().next().value
+        if (oldest === undefined) break
+        neteaseQrSessions.delete(oldest)
+    }
+}
 
 const parseSetCookie = (headers) => {
     const list = []
@@ -60,6 +76,7 @@ const weapiPost = async (path, data, cookies = []) => {
     const url = `https://music.163.com/weapi/${cleanPath}`
     const res = await fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(15000),
         headers: {
             'User-Agent': UA,
             Accept: 'application/json, text/plain, */*',
@@ -75,9 +92,10 @@ const weapiPost = async (path, data, cookies = []) => {
 }
 
 const getSession = (key) => {
+    pruneNeteaseQrSessions()
     let session = neteaseQrSessions.get(key)
     if (!session) {
-        session = { phase: 'waiting', result: null, inflight: null, cookies: createSessionCookies() }
+        session = { phase: 'waiting', result: null, inflight: null, cookies: createSessionCookies(), createdAt: Date.now() }
         neteaseQrSessions.set(key, session)
     }
     return session
@@ -99,11 +117,13 @@ export const createNeteaseQrSession = async () => {
     if (!unikey) {
         throw new Error(body?.message || body?.msg || '获取网易云二维码失败')
     }
+    pruneNeteaseQrSessions()
     neteaseQrSessions.set(unikey, {
         phase: 'waiting',
         result: null,
         inflight: null,
         cookies: nextCookies,
+        createdAt: Date.now(),
     })
     const qrurl = `https://music.163.com/login?codekey=${unikey}`
     return {

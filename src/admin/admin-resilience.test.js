@@ -107,4 +107,140 @@ describe('后台接口稳定性', () => {
         expect(vipLost).not.toHaveBeenCalled()
         expect(vipUnavailable).not.toHaveBeenCalled()
     })
+
+    it('阻止普通用户通过 /admin/profile 提权以及访问 Cookie/日志接口', async () => {
+        const app = new Hono()
+        adminRoutes(app)
+        const originalUsers = new Map(store.users)
+        vi.spyOn(store, 'saveToFile').mockResolvedValue()
+        vi.spyOn(store, 'addLog').mockResolvedValue()
+        try {
+            store.users.set('normal-user', {
+                username: 'normal-user',
+                password: store.hashPassword('old-pass-123'),
+                role: 'user',
+                token: 'user-session-token',
+                tokenExpiresAt: Date.now() + 60_000,
+            })
+            const userHeaders = {
+                'X-Auth-Username': 'normal-user',
+                'X-Auth-Token': 'user-session-token',
+                'Content-Type': 'application/json',
+            }
+
+            expect((await app.request('/admin/cookies', { headers: userHeaders })).status).toBe(403)
+            expect((await app.request('/admin/logs', { headers: userHeaders })).status).toBe(403)
+
+            const promoteRes = await app.request('/admin/profile', {
+                method: 'PUT',
+                headers: userHeaders,
+                body: JSON.stringify({ role: 'admin', newUsername: 'normal-user-2' }),
+            })
+            expect(promoteRes.status).toBe(200)
+            expect(store.users.get('normal-user-2')?.role).toBe('user')
+
+            const noOldPassRes = await app.request('/admin/profile', {
+                method: 'PUT',
+                headers: { ...userHeaders, 'X-Auth-Username': 'normal-user-2' },
+                body: JSON.stringify({ password: 'hacked-password' }),
+            })
+            expect(noOldPassRes.status).toBe(400)
+        } finally {
+            store.users.clear()
+            originalUsers.forEach((user, key) => store.users.set(key, user))
+        }
+    })
+
+    it('API Token 访问 /admin/check 与 /admin/password 不发生空指针异常', async () => {
+        const app = createApp()
+        const checkRes = await app.request('/admin/check', { headers: authHeaders })
+        expect(checkRes.status).toBe(200)
+        expect(await checkRes.json()).toMatchObject({ success: true, data: { username: 'test-admin', role: 'admin' } })
+
+        const pwdRes = await app.request('/admin/password', {
+            method: 'PUT',
+            headers: authHeaders,
+            body: JSON.stringify({ oldPassword: 'a', newPassword: 'b' }),
+        })
+        expect(pwdRes.status).toBe(400)
+    })
+
+    it('PUT /admin/cookies/:id 仅允许修改白名单字段，不可覆写敏感属性', async () => {
+        const app = createApp()
+        vi.spyOn(store, 'saveToFile').mockResolvedValue()
+        vi.spyOn(store, 'addLog').mockResolvedValue()
+        const cookieId = 'cookie-whitelist-test'
+        store.cookies.set(cookieId, {
+            id: cookieId,
+            platform: 'netease',
+            cookie: 'MUSIC_U=origin-cookie',
+            note: '原备注',
+            isActive: true,
+            isValid: false,
+            contributionToken: 'secret-revoke-token',
+        })
+        try {
+            const response = await app.request(`/admin/cookies/${cookieId}`, {
+                method: 'PUT',
+                headers: authHeaders,
+                body: JSON.stringify({
+                    note: '新备注',
+                    isActive: false,
+                    id: 'tampered',
+                    platform: 'tencent',
+                    isValid: true,
+                    contributionToken: 'tampered-token',
+                }),
+            })
+            expect(response.status).toBe(200)
+            const updated = store.getCookie(cookieId)
+            expect(updated.note).toBe('新备注')
+            expect(updated.isActive).toBe(false)
+            expect(updated.id).toBe(cookieId)
+            expect(updated.platform).toBe('netease')
+            expect(updated.isValid).toBe(false)
+            expect(updated.contributionToken).toBe('secret-revoke-token')
+        } finally {
+            store.cookies.delete(cookieId)
+        }
+    })
+
+    it('旧密码哈希登录时自动升级为 scrypt，且同一天重复每日备份自动跳过', async () => {
+        vi.spyOn(store, 'saveToFile').mockResolvedValue()
+        vi.spyOn(store, 'addLog').mockResolvedValue()
+        const username = 'legacy-rehash-user'
+        store.users.set(username, {
+            username,
+            password: store.legacyHashPassword('my-secret-pass'),
+            role: 'admin',
+        })
+        try {
+            const login = await store.authenticateUser(username, 'my-secret-pass')
+            expect(login.success).toBe(true)
+            expect(login.data.token.length).toBeGreaterThanOrEqual(32)
+            expect(store.users.get(username).password.startsWith('scrypt:v1:')).toBe(true)
+            expect(store.validateToken(username, login.data.token)).toBe(true)
+
+            store.users.get(username).tokenExpiresAt = Date.now() - 1000
+            expect(store.validateToken(username, login.data.token)).toBe(false)
+        } finally {
+            store.users.delete(username)
+        }
+
+        const prevDate = store.lastBackupDate
+        store.lastBackupDate = '2026-11-25'
+        try {
+            const skipped = await store.performDailyBackup({ date: '2026-11-25' })
+            expect(skipped).toMatchObject({ success: false, skipped: true, reason: 'already_backed_up' })
+        } finally {
+            store.lastBackupDate = prevDate
+        }
+    })
+
+    it('Webhook URL 拦截内网/元数据地址', () => {
+        expect(store.isValidWebhookUrl('https://hooks.example.com/notify')).toBe(true)
+        expect(store.isValidWebhookUrl('http://127.0.0.1:8080/hook')).toBe(false)
+        expect(store.isValidWebhookUrl('http://169.254.169.254/latest/meta-data/')).toBe(false)
+        expect(store.isValidWebhookUrl('http://10.0.0.1/hook')).toBe(false)
+    })
 })

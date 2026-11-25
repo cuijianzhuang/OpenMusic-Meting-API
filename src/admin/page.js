@@ -2635,7 +2635,14 @@ const getAdminHtml = () => `<!DOCTYPE html>
             const confirmPassword = document.getElementById('confirmPassword').value;
             if (newPassword !== confirmPassword) { showToast('两次输入的密码不一致', 'error'); return; }
             const res = await api('/admin/password', { method: 'PUT', body: JSON.stringify({ oldPassword, newPassword }) });
-            if (res?.success) { showToast('密码已修改'); document.getElementById('changePasswordForm').reset(); }
+            if (res?.success) {
+                if (res.data?.token) {
+                    authToken = res.data.token;
+                    localStorage.setItem('authToken', authToken);
+                }
+                showToast('密码已修改');
+                document.getElementById('changePasswordForm').reset();
+            }
             else showToast(res?.error || '修改失败', 'error');
         });
 

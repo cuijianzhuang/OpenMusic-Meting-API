@@ -31,6 +31,15 @@ const FALLBACK_CHAIN = [
 
 // ponytail: process-local challenges; use shared storage only for multi-process deployments.
 const pendingVerifications = new Map()
+const TRACK_FILE_CACHE_TTL_MS = 5 * 60 * 1000
+const TRACK_FILE_CACHE_MAX = 512
+const trackFileCache = new Map()
+let trackFileCacheFetchRef = null
+const TENCENT_FETCH_TIMEOUT_MS = 15000
+
+export const clearTencentTrackFileCache = () => {
+    trackFileCache.clear()
+}
 
 export const getTencentVerification = (cookie) => {
     const pending = pendingVerifications.get(cookie)
@@ -67,7 +76,23 @@ export const mergeTencentTrackAudioMeta = (track) => {
     }
 }
 
-const get_track_file = async (songmid) => {
+const get_track_file = async (songmid, { bypassCache = false } = {}) => {
+    if (trackFileCacheFetchRef !== globalThis.fetch) {
+        trackFileCache.clear()
+        trackFileCacheFetchRef = globalThis.fetch
+    }
+    if (!bypassCache) {
+        const now = Date.now()
+        const cached = trackFileCache.get(songmid)
+        if (cached) {
+            if (now - cached.at < TRACK_FILE_CACHE_TTL_MS) {
+                trackFileCache.delete(songmid)
+                trackFileCache.set(songmid, cached)
+                return cached.value
+            }
+            trackFileCache.delete(songmid)
+        }
+    }
     try {
         const data = {
             data: JSON.stringify({
@@ -79,8 +104,18 @@ const get_track_file = async (songmid) => {
             }),
         }
         const url = changeUrlQuery(data, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
-        const result = await (await fetch(url)).json()
-        return mergeTencentTrackAudioMeta(result?.songinfo?.data?.track_info)
+        const result = await (await fetch(url, { signal: AbortSignal.timeout(TENCENT_FETCH_TIMEOUT_MS) })).json()
+        const value = mergeTencentTrackAudioMeta(result?.songinfo?.data?.track_info)
+        if (value) {
+            trackFileCache.delete(songmid)
+            trackFileCache.set(songmid, { value, at: Date.now() })
+            while (trackFileCache.size > TRACK_FILE_CACHE_MAX) {
+                const oldest = trackFileCache.keys().next().value
+                if (oldest === undefined) break
+                trackFileCache.delete(oldest)
+            }
+        }
+        return value
     } catch {
         return null
     }
@@ -151,7 +186,8 @@ const fetchVkeyUrl = async (songmid, mediaMid, typeObj, uin, authst, cookie, ver
         hostUin: 0,
         format: 'json',
         inCharset: 'utf8',
-        outCharset: 'utf-8¬ice=0',
+        outCharset: 'utf-8',
+        notice: 0,
         platform: 'yqq.json',
         needNewCode: 0,
         data: JSON.stringify(data),
@@ -167,7 +203,7 @@ const fetchVkeyUrl = async (songmid, mediaMid, typeObj, uin, authst, cookie, ver
     }
 
     const url = changeUrlQuery(params, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
-    const result = await (await fetch(url)).json()
+    const result = await (await fetch(url, { signal: AbortSignal.timeout(TENCENT_FETCH_TIMEOUT_MS) })).json()
     const info = result?.req_0?.data?.midurlinfo?.[0]
     const purl = info?.purl || ''
 
@@ -211,13 +247,16 @@ const isPlayableUrl = async (url) => {
     try {
         const res = await fetch(url, {
             method: 'GET',
+            signal: AbortSignal.timeout(10000),
             headers: {
                 Range: 'bytes=0-1',
                 Referer: 'https://y.qq.com/',
                 'User-Agent': 'Mozilla/5.0',
             },
         })
-        return res.status === 200 || res.status === 206
+        const playable = res.status === 200 || res.status === 206
+        await res.body?.cancel?.().catch(() => {})
+        return playable
     } catch {
         return false
     }
@@ -263,7 +302,8 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
             hostUin: 0,
             format: 'jsonp',
             inCharset: 'utf8',
-            outCharset: 'utf-8¬ice=0',
+            outCharset: 'utf-8',
+            notice: 0,
             platform: 'yqq.json',
             needNewCode: 0,
             data: JSON.stringify(data),
@@ -273,7 +313,9 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
     }
 
     const songmid = ids[0]
-    const file = await get_track_file(songmid)
+    const file = await get_track_file(songmid, {
+        bypassCache: Boolean(options.verificationProbe || options.bypassTrackCache),
+    })
     const mediaMid = file?.media_mid || songmid
 
     for (const level of levels) {
@@ -321,9 +363,9 @@ export const get_song_info = async (id, cookie = '') => {
         }),
     };
 
-    const url = changeUrlQuery(data, 'http://u.y.qq.com/cgi-bin/musicu.fcg');
+    const url = changeUrlQuery(data, 'https://u.y.qq.com/cgi-bin/musicu.fcg');
 
-    let result = await fetch(url);
+    let result = await fetch(url, { signal: AbortSignal.timeout(TENCENT_FETCH_TIMEOUT_MS) });
 
     result = await result.json()
 

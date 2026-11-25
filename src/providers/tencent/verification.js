@@ -3,6 +3,19 @@ import puppeteer from 'puppeteer-core'
 
 const sessions = new Map()
 let browserPromise
+let shutdownHookRegistered = false
+
+const registerShutdownHook = () => {
+    if (shutdownHookRegistered) return
+    shutdownHookRegistered = true
+    const cleanup = () => {
+        const pending = browserPromise
+        browserPromise = null
+        if (pending) pending.then(browser => browser.close().catch(() => {})).catch(() => {})
+    }
+    process.once('SIGTERM', cleanup)
+    process.once('SIGINT', cleanup)
+}
 
 const getBrowser = () => {
     if (!browserPromise) {
@@ -12,8 +25,21 @@ const getBrowser = () => {
             '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
         ].find(candidate => fs.existsSync(candidate))
         if (!executablePath) throw new Error('服务端未找到 Chrome/Chromium，请设置 PUPPETEER_EXECUTABLE_PATH')
-        browserPromise = puppeteer.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] })
-            .catch(error => { browserPromise = null; throw error })
+        registerShutdownHook()
+        const launched = puppeteer.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] })
+            .then(browser => {
+                browser.once?.('disconnected', () => {
+                    if (browserPromise === launched) browserPromise = null
+                    for (const [, session] of sessions) clearTimeout(session.timer)
+                    sessions.clear()
+                })
+                return browser
+            })
+            .catch(error => {
+                if (browserPromise === launched) browserPromise = null
+                throw error
+            })
+        browserPromise = launched
     }
     return browserPromise
 }
@@ -23,11 +49,18 @@ export const closeTencentVerification = async (id) => {
     if (!session) return
     sessions.delete(id)
     clearTimeout(session.timer)
-    await session.context.close()
-    if (sessions.size === 0 && browserPromise) {
-        const browser = await browserPromise
-        browserPromise = null
-        await browser.close()
+    await Promise.resolve(session.context.close()).catch(() => {})
+    const pending = browserPromise
+    if (sessions.size === 0 && pending) {
+        try {
+            const browser = await pending
+            if (sessions.size === 0 && browserPromise === pending) {
+                browserPromise = null
+                await Promise.resolve(browser.close()).catch(() => {})
+            }
+        } catch {
+            if (browserPromise === pending) browserPromise = null
+        }
     }
 }
 
@@ -53,10 +86,14 @@ export const startTencentVerification = async (id, cookie, validUrl) => {
         timer.unref?.()
         sessions.set(id, { context, page, timer })
     } catch (error) {
-        await context.close()
-        if (sessions.size === 0) {
+        await Promise.resolve(context.close()).catch(() => {})
+        if (sessions.size === 0 && browserPromise) {
+            const pending = browserPromise
             browserPromise = null
-            await browser.close()
+            try {
+                const current = await pending
+                if (sessions.size === 0) await Promise.resolve(current.close()).catch(() => {})
+            } catch {}
         }
         throw error
     }

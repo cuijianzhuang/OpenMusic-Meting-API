@@ -153,7 +153,7 @@ export const request = async (method, url, data = {}, options) => {
         method,
         headers,
         body: new URLSearchParams(data).toString(),
-        ...(options.signal ? { signal: options.signal, redirect: 'error' } : {})
+        ...(options.signal ? { signal: options.signal, redirect: 'error' } : { signal: AbortSignal.timeout(15000) })
     }
 
 
@@ -200,7 +200,9 @@ export const request = async (method, url, data = {}, options) => {
             console.error(`Max retries exceeded.`)
             break
         }
-        await new Promise(resolve => setTimeout(resolve, 100))
+        if (res.code == -460) {
+            await new Promise(resolve => setTimeout(resolve, 100))
+        }
     } while (res.code == -460)
 
     return res;

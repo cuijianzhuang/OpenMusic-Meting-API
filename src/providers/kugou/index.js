@@ -154,7 +154,7 @@ export const buildKugouDevice = (cookie = {}, profile = KUGOU_PROFILES.lite) => 
   clientver: profile.clientver,
 })
 
-export const requestKugou = async (path, { params = {}, method = 'GET', body, cookie = {}, base = API_BASE, headers = {}, signed = true, profile = KUGOU_PROFILES.lite, responseType = 'json', timeoutMs = 0 } = {}) => {
+export const requestKugou = async (path, { params = {}, method = 'GET', body, cookie = {}, base = API_BASE, headers = {}, signed = true, profile = KUGOU_PROFILES.lite, responseType = 'json', timeoutMs = 15000 } = {}) => {
   const device = buildKugouDevice(cookie, profile)
   const clienttime = Math.floor(Date.now() / 1000)
   const allParams = signed ? { ...device, clienttime, ...params } : { ...params }
