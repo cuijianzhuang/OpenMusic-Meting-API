@@ -9,7 +9,7 @@ GET /api?server=tencent&type=lrc&id=003OUlho2HcRHC&format=json
 
 返回 `version`、`lyric`、`translation`、`romanization`、`wordLyric`、`wordFormat`、`source`，不透传账号凭据或原始上游数据
 
-网易云使用 `/api/song/lyric/v1` 的 YRC，QQ 使用 `music.musichallSong.PlayLyricInfo.GetPlayLyricInfo` 的 QRC，酷狗使用 `lyrics.kugou.com` 的 KRC，平台逐字缺失时网易云、QQ 通过 AMLL 官方接口按平台 ID 查询 TTML
+网易云使用 `/api/song/lyric/v1` 的 YRC，QQ 使用 `music.musichallSong.PlayLyricInfo.GetPlayLyricInfo` 的 QRC，酷狗使用 `lyrics.kugou.com` 的 KRC，汽水保留原生逐字标签为 KRC，平台逐字缺失时网易云、QQ（优先使用数字 songID）通过 AMLL 官方接口查询 TTML，房间私有接口 `/admin/openmusic` 在 `type=lrc&format=json` 下执行同一套结构化补全
 
 没有时间轴时保留原逐行歌词，不进行歌词时间插值，也不做跨音源的模糊歌曲匹配，失败会记录不含凭据的降级日志
 

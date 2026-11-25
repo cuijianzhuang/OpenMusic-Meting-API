@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib'
 import { request } from '../providers/netease/util.js'
 import { qrcDecrypt } from '../vendor/folia/qrcDecrypt.js'
 
@@ -56,18 +57,28 @@ async function qqWords(mid, cookie) {
         if (result.code !== 0 || result.request?.code !== 0) throw new Error('QQ lyric unavailable')
         return result.request.data
     }
-    const info = await call('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_mid: mid })
+    const detailParam = /^\d+$/.test(String(mid)) ? { song_id: Number(mid) } : { song_mid: String(mid) }
+    const info = await call('music.pf_song_detail_svr', 'get_song_detail_yqq', detailParam)
     const song = info?.track_info
     if (!song?.id) return {}
+    const qqSongId = String(song.id)
     const b64 = value => Buffer.from(String(value || '')).toString('base64')
     const payload = await call('music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', {
         songID: Number(song.id), songName: b64(song.name), albumName: b64(song.album?.name),
         singerName: b64(song.singer?.map(item => item.name).join(', ')), interval: song.interval || 0,
         crypt: 1, ct: 19, cv: 2111, lrc_t: 0, qrc: 1, qrc_t: 0, roma: 1, roma_t: 0, trans: 1, trans_t: 0, type: 0,
     })
-    const decode = async value => typeof value === 'string' && /^[0-9a-f]+$/i.test(value) && value.length <= MAX_BYTES ? qrcDecrypt(value) : ''
+    const decode = async value => {
+        if (typeof value !== 'string' || !/^[0-9a-f]+$/i.test(value) || value.length > MAX_BYTES) return ''
+        try { return await qrcDecrypt(value) } catch { return '' }
+    }
     const qrc = await decode(payload.lyric)
-    return { qrc: /\[\d+,\d+\]/.test(qrc) ? qrc : '', tlyric: await decode(payload.trans), romalrc: await decode(payload.roma) }
+    return {
+        qrc: /\[\d+,\d+\]/.test(qrc) ? qrc : '',
+        tlyric: await decode(payload.trans),
+        romalrc: await decode(payload.roma),
+        qqSongId,
+    }
 }
 
 async function kugouWords(id) {
@@ -81,29 +92,22 @@ async function kugouWords(id) {
     if (bytes.subarray(0, 4).toString() !== 'krc1') return {}
     const key = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105]
     const compressed = bytes.subarray(4).map((value, index) => value ^ key[index % 16])
-    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate'))
-    const reader = stream.getReader()
-    const chunks = []; let size = 0
-    try {
-        while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            size += value.length
-            if (size > MAX_BYTES) throw new Error('KRC too large')
-            chunks.push(value)
-        }
-    } finally { await reader.cancel().catch(() => {}) }
-    return { krc: Buffer.concat(chunks).toString('utf8') }
+    const inflated = inflateSync(Buffer.from(compressed), { maxOutputLength: MAX_BYTES })
+    return { krc: inflated.toString('utf8') }
 }
 
 export async function getStructuredLyrics(server, id, cookie, original) {
     let data = typeof original === 'string' ? { lyric: original } : { ...original }
+    let qqSongId = ''
     if (!normalizeStructuredLyrics(data).wordLyric) {
         try {
             const extra = server === 'netease' ? await neteaseWords(id, cookie)
                 : server === 'tencent' ? await qqWords(id, cookie)
                     : server === 'kugou' ? await kugouWords(id) : {}
-            for (const [key, value] of Object.entries(extra)) if (text(value)) data[key] = value
+            if (text(extra?.qqSongId)) qqSongId = extra.qqSongId
+            for (const [key, value] of Object.entries(extra)) {
+                if (key !== 'qqSongId' && text(value)) data[key] = value
+            }
         } catch {
             console.warn(`[Lyrics] ${server} word timing unavailable`)
         }
@@ -112,11 +116,18 @@ export async function getStructuredLyrics(server, id, cookie, original) {
     if (result.wordLyric || !['netease', 'tencent'].includes(server) || !/^[a-z0-9]{1,80}$/i.test(String(id))) return result
     try {
         const key = server === 'netease' ? 'ncmMusicId' : 'qqMusicId'
-        const payload = await jsonRequest(`https://api.amll.dev/v1/lyrics/get?${new URLSearchParams({ [key]: String(id) })}`)
-        if (payload.status === 200 && payload.data?.format === 'ttml' && text(payload.data.lyrics)) {
-            result.wordLyric = payload.data.lyrics
-            result.wordFormat = 'ttml'
-            result.source = 'amll'
+        const candidates = server === 'tencent' && qqSongId && qqSongId !== String(id)
+            ? [qqSongId, String(id)]
+            : [String(id)]
+        for (const candidateId of candidates) {
+            if (!/^[a-z0-9]{1,80}$/i.test(candidateId)) continue
+            const payload = await jsonRequest(`https://api.amll.dev/v1/lyrics/get?${new URLSearchParams({ [key]: candidateId })}`)
+            if (payload.status === 200 && payload.data?.format === 'ttml' && text(payload.data.lyrics)) {
+                result.wordLyric = payload.data.lyrics
+                result.wordFormat = 'ttml'
+                result.source = 'amll'
+                break
+            }
         }
     } catch { console.warn('[Lyrics] AMLL fallback unavailable') }
     return result

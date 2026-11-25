@@ -1,3 +1,5 @@
+// Adapted for Node.js zlib decompression (handles 3DES 8-byte block padding trailing bytes)
+import { inflateSync } from 'node:zlib';
 // src/services/onlineMusic/qq/qrcDecrypt.ts
 /**
  * QQ Music QRC lyric decryption module.
@@ -276,41 +278,9 @@ function tripledes_crypt(data, keySchedule) {
  * Helper to decompress raw deflate data using browser's DecompressionStream.
  */
 export async function decompressDeflate(bytes) {
-    const ds = new DecompressionStream('deflate');
-    const writer = ds.writable.getWriter();
-    writer.write(new Uint8Array(bytes)).catch(() => { });
-    writer.close().catch(() => { });
-    const reader = ds.readable.getReader();
-    const chunks = [];
-    let totalBytes = 0;
-    try {
-        while (true) {
-            const { done, value } = await reader.read();
-            if (value) {
-                totalBytes += value.length;
-                if (totalBytes > 1024 * 1024) throw new Error('QRC too large');
-                chunks.push(value);
-            }
-            if (done) {
-                break;
-            }
-        }
-    }
-    catch (error) {
-        throw error;
-    }
-    finally {
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-    }
-    const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-    const result = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const chunk of chunks) {
-        result.set(chunk, offset);
-        offset += chunk.length;
-    }
-    return new TextDecoder('utf-8').decode(result);
+    const buffer = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const inflated = inflateSync(buffer, { maxOutputLength: 1024 * 1024 });
+    return new TextDecoder('utf-8').decode(inflated);
 }
 /**
  * Decrypts QQ Music QRC lyrics string.

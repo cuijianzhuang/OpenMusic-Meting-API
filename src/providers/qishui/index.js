@@ -486,32 +486,42 @@ const normalizeLyric = (input) => text(input).replace(/\\n/g, '\n').split('\n').
     return `[${String(minutes).padStart(2, '0')}:${secondsValue}]${body}`
 }).join('\n')
 
-const lyricText = (node) => {
-    if (typeof node === 'string' && node.includes('[')) return normalizeLyric(node)
+const rawLyricText = (node) => {
+    if (typeof node === 'string' && node.includes('[')) return text(node).replace(/\\n/g, '\n')
     if (!node || typeof node !== 'object') return ''
-    return lyricText(node.content || node.lyric_text || node.lyric || node.text || node.entity)
+    return rawLyricText(node.content || node.lyric_text || node.lyric || node.text || node.entity)
 }
 
-const findLyrics = (payload) => {
+const isWordTimedQishuiLyric = (raw) => /^\[\d+,\d+\].*<\d+,\d+,\d+>/m.test(raw)
+
+export const findLyrics = (payload) => {
     let lyric = ''
     let tlyric = ''
+    let krc = ''
     const seen = new Set()
     const visit = (node, path = '', depth = 0) => {
-        if (!node || depth > 7 || seen.has(node) || (lyric && tlyric)) return
+        if (!node || depth > 7 || seen.has(node) || (lyric && tlyric && krc)) return
         if (typeof node !== 'object') return
         seen.add(node)
         Object.entries(node).slice(0, 120).forEach(([key, value]) => {
             const next = `${path}.${key}`
             if (/lyric|translation|tlyric/i.test(key)) {
-                const valueText = lyricText(value)
-                if (/translation|tlyric|translated/i.test(next)) tlyric ||= valueText
-                else lyric ||= valueText
+                const rawText = rawLyricText(value)
+                if (rawText) {
+                    const valueText = normalizeLyric(rawText)
+                    if (/translation|tlyric|translated/i.test(next)) {
+                        tlyric ||= valueText
+                    } else {
+                        lyric ||= valueText
+                        if (!krc && isWordTimedQishuiLyric(rawText)) krc = rawText
+                    }
+                }
             }
             visit(value, next, depth + 1)
         })
     }
     visit(payload)
-    return { lyric, tlyric }
+    return krc ? { lyric, tlyric, krc } : { lyric, tlyric }
 }
 
 const get_lyric = async (id, cookie) => {

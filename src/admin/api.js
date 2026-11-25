@@ -14,6 +14,7 @@ import { get_url } from '../util.js'
 import { wrapQishuiPlayPayload } from '../providers/qishui/audio.js'
 import { parseNeteasePagination } from '../service/netease-pagination.js'
 import { musicFailure } from '../service/music-errors.js'
+import { getStructuredLyrics } from '../service/structured-lyrics.js'
 
 /**
  * 汽水二次验证 iframe 专用鉴权。
@@ -417,6 +418,7 @@ export const adminRoutes = (app) => {
         const server = String(c.req.query('server') || '').trim().toLowerCase()
         const type = String(c.req.query('type') || '').trim().toLowerCase()
         const id = String(c.req.query('id') || '').trim()
+        const format = String(c.req.query('format') || '').trim().toLowerCase()
         const cookie = String(c.req.header('X-OpenMusic-Cookie') || '').trim()
         const providers = new Providers()
         const provider = providers.get(server)
@@ -424,13 +426,28 @@ export const adminRoutes = (app) => {
             return c.json({ success: false, error: '房间私有接口参数无效', code: 'INVALID_MUSIC_REQUEST' }, 400)
         }
         if (!cookie) return c.json({ success: false, error: '房间音源登录凭证为空', code: 'MUSIC_COOKIE_REQUIRED' }, 400)
+        if (type === 'lrc' && format === 'json' && !/^[a-z0-9_-]{1,256}$/i.test(id)) {
+            return c.json({ error: 'invalid lyric id', code: 'INVALID_LYRIC_ID' }, 400)
+        }
         c.set('apiLogContext', { platform: server })
         const pagination = parseNeteasePagination(c.req.query(), server, type)
         if (pagination === null) {
             return c.json({ success: false, error: '分页参数不合法：limit 为 1-100，page 从 1 开始，offset 从 0 开始', code: 'INVALID_PAGINATION' }, 400)
         }
         try {
-            let data = await provider.handle(type, id, cookie, { quality: c.req.query('quality'), ...pagination })
+            let data
+            try {
+                data = await provider.handle(type, id, cookie, { quality: c.req.query('quality'), ...pagination })
+            } catch (error) {
+                if (type === 'lrc' && format === 'json' && ['netease', 'tencent', 'kugou'].includes(server)) {
+                    console.warn(`[Lyrics] ${server} scoped ordinary lyric unavailable, trying word timing`)
+                    return c.json(await getStructuredLyrics(server, id, cookie, {}))
+                }
+                throw error
+            }
+            if (type === 'lrc' && format === 'json') {
+                return c.json(await getStructuredLyrics(server, id, cookie, data))
+            }
             if (server === 'qishui' && type === 'url' && data?.url && data?.auth) {
                 data = wrapQishuiPlayPayload(c, data)
             }
