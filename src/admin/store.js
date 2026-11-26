@@ -58,7 +58,10 @@ const MAX_MONITOR_LOGS_IN_MEMORY = 500
 const MAX_API_LOGS_IN_MEMORY = 1000
 const MAX_SECURITY_ENTRIES = 2000
 const DEFERRED_SAVE_DELAY_MS = 2000
+const STATS_SAVE_DELAY_MS = 30 * 1000
 const ALL_STORE_MODULES = ['cookies', 'users', 'logs', 'security', 'config', 'monitorLogs', 'apiLogs', 'apiTokens']
+const BACKUP_DATE_DIR_RE = /^\d{4}-\d{2}-\d{2}$/
+const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const ALLOWED_PUBLIC_COOKIE_FIELDS = new Set(['cookie', 'note', 'isActive'])
 const ALLOWED_INTERNAL_COOKIE_FIELDS = new Set([
     'cookie', 'note', 'isActive', 'isValid', 'validatedAt', 'userInfo', 'validationError',
@@ -257,8 +260,10 @@ class DataStore {
         this.isBackingUp = false
         this.dirtyModules = new Set()
         this.flushTimer = null
+        this.flushDueAt = 0
         this.flushPromise = null
         this.usersLoadFailed = false
+        this.corruptedModules = new Set()
         this.exitHooksRegistered = false
         this.initialized = false
     }
@@ -303,7 +308,15 @@ class DataStore {
         if (isServerRuntime && runtime === 'node') {
             this.syncBackupSchedule()
             if (this.isBackupEnabled()) {
-                await this.performDailyBackup()
+                const todayKey = formatBackupDate()
+                const todayDir = path.join(this.getBackupDir(), todayKey)
+                if (this.corruptedModules.size > 0) {
+                    console.warn('[DataStore] 检测到损坏数据模块，跳过启动备份以保护现有备份:', [...this.corruptedModules].join(','))
+                } else if (this.isBackupDirValid(todayDir)) {
+                    this.lastBackupDate = todayKey
+                } else {
+                    await this.performDailyBackup()
+                }
             }
         }
         
@@ -365,6 +378,7 @@ class DataStore {
             if (this.flushTimer) {
                 clearTimeout(this.flushTimer)
                 this.flushTimer = null
+                this.flushDueAt = 0
             }
             if (this.dirtyModules.size > 0) {
                 const modules = [...this.dirtyModules]
@@ -402,14 +416,40 @@ class DataStore {
             || path.join(this.getDataDir(), COOKIE_KEY_FILE)
         if (fs.existsSync(keyPath)) {
             const key = this.parseCookieEncryptionKey(fs.readFileSync(keyPath, 'utf-8'))
-            if (!key) throw new Error(`Cookie 加密密钥文件无效: ${keyPath}`)
-            this.cookieEncryptionKey = key
-            return
+            if (key) {
+                this.cookieEncryptionKey = key
+                return
+            }
+            for (const backup of this.listBackupDirs()) {
+                const backupKeyPath = path.join(backup.dirPath, COOKIE_KEY_FILE)
+                if (!fs.existsSync(backupKeyPath)) continue
+                const backupRaw = fs.readFileSync(backupKeyPath, 'utf-8')
+                const backupKey = this.parseCookieEncryptionKey(backupRaw)
+                if (!backupKey) continue
+                this.quarantineCorruptFile(keyPath, 0o600)
+                this.writeFileAtomicSync(keyPath, backupRaw, 0o600)
+                console.warn(`[DataStore] ${COOKIE_KEY_FILE} 损坏或为空，已自动从备份 ${backup.name} 恢复`)
+                this.cookieEncryptionKey = backupKey
+                return
+            }
+            throw new Error(`Cookie 加密密钥文件无效: ${keyPath}`)
         }
 
         const key = nodeCrypto.randomBytes(32)
-        fs.writeFileSync(keyPath, key.toString('base64'), { mode: 0o600, flag: 'wx' })
+        const keyDir = path.dirname(keyPath)
+        if (!fs.existsSync(keyDir)) fs.mkdirSync(keyDir, { recursive: true })
+        let keyFd = null
+        try {
+            keyFd = fs.openSync(keyPath, 'wx', 0o600)
+            fs.writeFileSync(keyFd, key.toString('base64'), 'utf8')
+            fs.fsyncSync(keyFd)
+        } finally {
+            if (keyFd !== null) {
+                try { fs.closeSync(keyFd) } catch {}
+            }
+        }
         try { fs.chmodSync(keyPath, 0o600) } catch {}
+        this.syncDirectorySync(keyDir)
         this.cookieEncryptionKey = key
         console.log(`Cookie encryption: 已自动生成密钥 ${keyPath}`)
     }
@@ -461,11 +501,130 @@ class DataStore {
         }
         const dataDir = this.getDataDir()
         const cookiesPath = path.join(dataDir, COOKIES_FILE)
+        this.writeFileAtomicSync(cookiesPath, JSON.stringify(encrypted, null, 2), 0o600)
+    }
+
+    syncDirectorySync(dirPath) {
+        if (runtime !== 'node') return
+        let dirFd = null
+        try {
+            dirFd = fs.openSync(dirPath, 'r')
+            fs.fsyncSync(dirFd)
+        } catch {
+        } finally {
+            if (dirFd !== null) {
+                try { fs.closeSync(dirFd) } catch {}
+            }
+        }
+    }
+
+    async syncDirectoryAsync(dirPath) {
+        if (runtime !== 'node') return
+        let dirHandle = null
+        try {
+            dirHandle = await fs.promises.open(dirPath, 'r')
+            await dirHandle.sync()
+        } catch {
+        } finally {
+            if (dirHandle) {
+                await dirHandle.close().catch(() => {})
+            }
+        }
+    }
+
+    writeFileAtomicSync(targetPath, content, mode = 0o644) {
+        if (runtime !== 'node') return
+        const parentDir = path.dirname(targetPath)
+        if (!fs.existsSync(parentDir)) fs.mkdirSync(parentDir, { recursive: true })
         const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
-        const temporaryPath = `${cookiesPath}.${process.pid}.${suffix}.tmp`
-        fs.writeFileSync(temporaryPath, JSON.stringify(encrypted, null, 2), { mode: 0o600 })
-        fs.renameSync(temporaryPath, cookiesPath)
-        try { fs.chmodSync(cookiesPath, 0o600) } catch {}
+        const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
+        let fileFd = null
+        try {
+            fileFd = fs.openSync(temporaryPath, 'w', mode)
+            fs.writeFileSync(fileFd, content, 'utf8')
+            fs.fsyncSync(fileFd)
+            fs.closeSync(fileFd)
+            fileFd = null
+            fs.renameSync(temporaryPath, targetPath)
+            if (mode === 0o600) {
+                try { fs.chmodSync(targetPath, 0o600) } catch {}
+            }
+            this.syncDirectorySync(parentDir)
+        } catch (err) {
+            if (fileFd !== null) {
+                try { fs.closeSync(fileFd) } catch {}
+            }
+            try { fs.unlinkSync(temporaryPath) } catch {}
+            throw err
+        }
+    }
+
+    async writeFileAtomicAsync(targetPath, content, mode = 0o644) {
+        if (runtime !== 'node') return
+        const parentDir = path.dirname(targetPath)
+        await fs.promises.mkdir(parentDir, { recursive: true })
+        const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
+        const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
+        let fileHandle = null
+        try {
+            fileHandle = await fs.promises.open(temporaryPath, 'w', mode)
+            await fileHandle.writeFile(content, 'utf8')
+            await fileHandle.sync()
+            await fileHandle.close()
+            fileHandle = null
+            await fs.promises.rename(temporaryPath, targetPath)
+            if (mode === 0o600) {
+                await fs.promises.chmod(targetPath, 0o600).catch(() => {})
+            }
+            await this.syncDirectoryAsync(parentDir)
+        } catch (err) {
+            if (fileHandle) {
+                await fileHandle.close().catch(() => {})
+            }
+            await fs.promises.unlink(temporaryPath).catch(() => {})
+            throw err
+        }
+    }
+
+    listBackupDirs() {
+        if (runtime !== 'node') return []
+        const backupRoot = this.getBackupDir()
+        if (!fs.existsSync(backupRoot)) return []
+        try {
+            return fs.readdirSync(backupRoot, { withFileTypes: true })
+                .filter(entry => entry.isDirectory() && BACKUP_DATE_DIR_RE.test(entry.name))
+                .sort((left, right) => right.name.localeCompare(left.name))
+                .map(entry => ({
+                    name: entry.name,
+                    dirPath: path.join(backupRoot, entry.name),
+                }))
+        } catch {
+            return []
+        }
+    }
+
+    hasNonEmptyJsonObject(filePath) {
+        const parsed = this.readJsonFileSafe(filePath, path.basename(filePath))
+        return !parsed.error && isPlainObject(parsed.data) && Object.keys(parsed.data).length > 0
+    }
+
+    isBackupDirValid(dirPath) {
+        if (!dirPath || !fs.existsSync(dirPath)) return false
+        const cookiesRes = this.readJsonFileSafe(path.join(dirPath, COOKIES_FILE), COOKIES_FILE)
+        const tokensRes = this.readJsonFileSafe(path.join(dirPath, API_TOKENS_FILE), API_TOKENS_FILE)
+        return cookiesRes.exists && !cookiesRes.error && isPlainObject(cookiesRes.data)
+            && tokensRes.exists && !tokensRes.error && isPlainObject(tokensRes.data)
+    }
+
+    quarantineCorruptFile(filePath, mode = 0o644) {
+        if (runtime !== 'node' || !fs.existsSync(filePath)) return
+        const corruptPath = `${filePath}.corrupt-${Date.now()}`
+        try {
+            fs.copyFileSync(filePath, corruptPath)
+            if (mode === 0o600) {
+                try { fs.chmodSync(corruptPath, 0o600) } catch {}
+            }
+        } catch {}
     }
 
     serializeModulePayload(moduleName) {
@@ -516,17 +675,10 @@ class DataStore {
             const spec = this.serializeModulePayload(moduleName)
             if (!spec) continue
             const targetPath = path.join(dataDir, spec.file)
-            const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
-            const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
             try {
-                fs.writeFileSync(temporaryPath, spec.content, { mode: spec.mode })
-                fs.renameSync(temporaryPath, targetPath)
-                if (spec.mode === 0o600) {
-                    try { fs.chmodSync(targetPath, 0o600) } catch {}
-                }
-            } catch (e) {
-                try { fs.unlinkSync(temporaryPath) } catch {}
-                console.error(`Save module ${moduleName} sync error:`, e.message)
+                this.writeFileAtomicSync(targetPath, spec.content, spec.mode)
+            } catch (err) {
+                console.error(`Save module ${moduleName} sync error:`, err.message)
             }
         }
     }
@@ -539,17 +691,10 @@ class DataStore {
             const spec = this.serializeModulePayload(moduleName)
             if (!spec) continue
             const targetPath = path.join(dataDir, spec.file)
-            const suffix = nodeCrypto ? nodeCrypto.randomBytes(4).toString('hex') : String(Date.now())
-            const temporaryPath = `${targetPath}.${process.pid}.${suffix}.tmp`
             try {
-                await fs.promises.writeFile(temporaryPath, spec.content, { mode: spec.mode })
-                await fs.promises.rename(temporaryPath, targetPath)
-                if (spec.mode === 0o600) {
-                    await fs.promises.chmod(targetPath, 0o600).catch(() => {})
-                }
-            } catch (e) {
-                await fs.promises.unlink(temporaryPath).catch(() => {})
-                console.error(`Save module ${moduleName} error:`, e.message)
+                await this.writeFileAtomicAsync(targetPath, spec.content, spec.mode)
+            } catch (err) {
+                console.error(`Save module ${moduleName} error:`, err.message)
             }
         }
     }
@@ -559,6 +704,7 @@ class DataStore {
         if (this.flushTimer) {
             clearTimeout(this.flushTimer)
             this.flushTimer = null
+            this.flushDueAt = 0
         }
         if (this.flushPromise) {
             await this.flushPromise
@@ -587,14 +733,56 @@ class DataStore {
         }
     }
 
+    readJsonFileWithBackupFallback(fileName, moduleName, validator, options = {}) {
+        const dataDir = this.getDataDir()
+        const primaryPath = path.join(dataDir, fileName)
+        const mode = options.mode || 0o644
+        const primaryRes = this.readJsonFileSafe(primaryPath, fileName)
+        if (!primaryRes.exists) {
+            return { exists: false, data: null, error: null, recoveredFromBackup: false }
+        }
+        if (!primaryRes.error && validator(primaryRes.data)) {
+            return { ...primaryRes, recoveredFromBackup: false }
+        }
+
+        this.quarantineCorruptFile(primaryPath, mode)
+        for (const backup of this.listBackupDirs()) {
+            const backupFilePath = path.join(backup.dirPath, fileName)
+            const backupRes = this.readJsonFileSafe(backupFilePath, `${backup.name}/${fileName}`)
+            if (!backupRes.exists || backupRes.error || !validator(backupRes.data)) continue
+            try {
+                const rawContent = fs.readFileSync(backupFilePath, 'utf-8')
+                this.writeFileAtomicSync(primaryPath, rawContent, mode)
+            } catch (err) {
+                console.error(`Restore ${fileName} from backup ${backup.name} write error:`, err.message)
+            }
+            console.warn(`[DataStore] ${fileName} 损坏或为空，已自动从备份 ${backup.name} 恢复`)
+            return {
+                exists: true,
+                data: backupRes.data,
+                error: null,
+                recoveredFromBackup: true,
+                backupDate: backup.name,
+            }
+        }
+
+        this.corruptedModules.add(moduleName)
+        return {
+            exists: true,
+            data: null,
+            error: primaryRes.error || new Error(`Invalid ${fileName} structure`),
+            recoveredFromBackup: false,
+        }
+    }
+
     async loadFromFile() {
         if (runtime !== 'node') return
-        const dataDir = this.getDataDir()
+        this.corruptedModules.clear()
+        this.usersLoadFailed = false
 
         try {
-            const cookiesPath = path.join(dataDir, COOKIES_FILE)
-            const cookiesRes = this.readJsonFileSafe(cookiesPath, COOKIES_FILE)
-            if (cookiesRes.exists && cookiesRes.data && typeof cookiesRes.data === 'object') {
+            const cookiesRes = this.readJsonFileWithBackupFallback(COOKIES_FILE, 'cookies', isPlainObject, { mode: 0o600 })
+            if (cookiesRes.exists && isPlainObject(cookiesRes.data)) {
                 this.cookies = new Map(Object.entries(cookiesRes.data))
                 let migrated = false
                 for (const [id, cookie] of this.cookies) {
@@ -620,44 +808,45 @@ class DataStore {
             }
         } catch (e) {
             console.error('Load cookies error:', e.message)
+            this.corruptedModules.add('cookies')
         }
 
-        const usersRes = this.readJsonFileSafe(path.join(dataDir, USERS_FILE), USERS_FILE)
+        const usersRes = this.readJsonFileWithBackupFallback(USERS_FILE, 'users', isPlainObject, { mode: 0o600 })
         if (usersRes.error) {
             this.usersLoadFailed = true
-        } else if (usersRes.exists && usersRes.data && typeof usersRes.data === 'object') {
+        } else if (usersRes.exists && isPlainObject(usersRes.data)) {
             this.users = new Map(Object.entries(usersRes.data))
         }
 
-        const logsRes = this.readJsonFileSafe(path.join(dataDir, LOGS_FILE), LOGS_FILE)
+        const logsRes = this.readJsonFileWithBackupFallback(LOGS_FILE, 'logs', Array.isArray)
         if (Array.isArray(logsRes.data)) {
             this.logs = logsRes.data.slice(-MAX_LOGS_IN_MEMORY)
         }
 
-        const securityRes = this.readJsonFileSafe(path.join(dataDir, SECURITY_FILE), SECURITY_FILE)
-        if (securityRes.data && typeof securityRes.data === 'object') {
+        const securityRes = this.readJsonFileWithBackupFallback(SECURITY_FILE, 'security', isPlainObject, { mode: 0o600 })
+        if (isPlainObject(securityRes.data)) {
             this.loginAttempts = new Map(Object.entries(securityRes.data.loginAttempts || {}))
             this.lockedAccounts = new Map(Object.entries(securityRes.data.lockedAccounts || {}))
             this.pruneSecurityMaps()
         }
 
-        const configRes = this.readJsonFileSafe(path.join(dataDir, CONFIG_FILE), CONFIG_FILE)
-        if (configRes.data && typeof configRes.data === 'object') {
+        const configRes = this.readJsonFileWithBackupFallback(CONFIG_FILE, 'config', isPlainObject)
+        if (isPlainObject(configRes.data)) {
             this.config = configRes.data
         }
 
-        const monitorLogsRes = this.readJsonFileSafe(path.join(dataDir, MONITOR_LOGS_FILE), MONITOR_LOGS_FILE)
+        const monitorLogsRes = this.readJsonFileWithBackupFallback(MONITOR_LOGS_FILE, 'monitorLogs', Array.isArray)
         if (Array.isArray(monitorLogsRes.data)) {
             this.monitorLogs = monitorLogsRes.data.slice(-MAX_MONITOR_LOGS_IN_MEMORY)
         }
 
-        const apiLogsRes = this.readJsonFileSafe(path.join(dataDir, API_LOGS_FILE), API_LOGS_FILE)
+        const apiLogsRes = this.readJsonFileWithBackupFallback(API_LOGS_FILE, 'apiLogs', Array.isArray)
         if (Array.isArray(apiLogsRes.data)) {
             this.apiLogs = apiLogsRes.data.slice(-MAX_API_LOGS_IN_MEMORY)
         }
 
-        const apiTokensRes = this.readJsonFileSafe(path.join(dataDir, API_TOKENS_FILE), API_TOKENS_FILE)
-        if (apiTokensRes.data && typeof apiTokensRes.data === 'object') {
+        const apiTokensRes = this.readJsonFileWithBackupFallback(API_TOKENS_FILE, 'apiTokens', isPlainObject, { mode: 0o600 })
+        if (isPlainObject(apiTokensRes.data)) {
             this.apiTokens = new Map(Object.entries(apiTokensRes.data))
         }
     }
@@ -665,17 +854,29 @@ class DataStore {
     async saveToFile(modules = null, options = {}) {
         if (runtime !== 'node') return
         const targetModules = Array.isArray(modules) && modules.length > 0 ? modules : ALL_STORE_MODULES
+        let addedAny = false
         for (const moduleName of targetModules) {
+            if (this.corruptedModules.has(moduleName)) {
+                if (options?.defer) continue
+                this.corruptedModules.delete(moduleName)
+            }
             this.dirtyModules.add(moduleName)
+            addedAny = true
         }
+        if (!addedAny) return
 
         try {
             if (options?.defer) {
-                if (!this.flushTimer) {
+                const delayMs = Math.max(200, Number(options.delayMs) || DEFERRED_SAVE_DELAY_MS)
+                const targetDueAt = Date.now() + delayMs
+                if (!this.flushTimer || (this.flushDueAt && targetDueAt < this.flushDueAt)) {
+                    if (this.flushTimer) clearTimeout(this.flushTimer)
+                    this.flushDueAt = targetDueAt
                     this.flushTimer = setTimeout(() => {
                         this.flushTimer = null
+                        this.flushDueAt = 0
                         void this.flushPendingWrites()
-                    }, DEFERRED_SAVE_DELAY_MS)
+                    }, delayMs)
                     this.flushTimer.unref?.()
                 }
             } else {
@@ -707,34 +908,31 @@ class DataStore {
             }
         }
         const cookiesBackupPath = path.join(targetDir, COOKIES_FILE)
-        fs.writeFileSync(cookiesBackupPath, JSON.stringify(encryptedCookies, null, 2), { mode: 0o600 })
-        try { fs.chmodSync(cookiesBackupPath, 0o600) } catch {}
-
-        fs.writeFileSync(path.join(targetDir, USERS_FILE), JSON.stringify(Object.fromEntries(this.users), null, 2))
-        fs.writeFileSync(path.join(targetDir, LOGS_FILE), JSON.stringify(this.logs.slice(-1000), null, 2))
-        fs.writeFileSync(path.join(targetDir, SECURITY_FILE), JSON.stringify({
+        this.writeFileAtomicSync(cookiesBackupPath, JSON.stringify(encryptedCookies, null, 2), 0o600)
+        this.writeFileAtomicSync(path.join(targetDir, USERS_FILE), JSON.stringify(Object.fromEntries(this.users), null, 2), 0o600)
+        this.writeFileAtomicSync(path.join(targetDir, LOGS_FILE), JSON.stringify(this.logs.slice(-1000), null, 2), 0o644)
+        this.writeFileAtomicSync(path.join(targetDir, SECURITY_FILE), JSON.stringify({
             loginAttempts: Object.fromEntries(this.loginAttempts),
             lockedAccounts: Object.fromEntries(this.lockedAccounts),
-        }, null, 2))
-        fs.writeFileSync(path.join(targetDir, CONFIG_FILE), JSON.stringify(this.config, null, 2))
-        fs.writeFileSync(path.join(targetDir, MONITOR_LOGS_FILE), JSON.stringify(this.monitorLogs.slice(-500), null, 2))
-        fs.writeFileSync(path.join(targetDir, API_LOGS_FILE), JSON.stringify(this.apiLogs.slice(-1000), null, 2))
-        fs.writeFileSync(path.join(targetDir, API_TOKENS_FILE), JSON.stringify(Object.fromEntries(this.apiTokens), null, 2))
+        }, null, 2), 0o600)
+        this.writeFileAtomicSync(path.join(targetDir, CONFIG_FILE), JSON.stringify(this.config, null, 2), 0o644)
+        this.writeFileAtomicSync(path.join(targetDir, MONITOR_LOGS_FILE), JSON.stringify(this.monitorLogs.slice(-500), null, 2), 0o644)
+        this.writeFileAtomicSync(path.join(targetDir, API_LOGS_FILE), JSON.stringify(this.apiLogs.slice(-1000), null, 2), 0o644)
+        this.writeFileAtomicSync(path.join(targetDir, API_TOKENS_FILE), JSON.stringify(Object.fromEntries(this.apiTokens), null, 2), 0o600)
 
         const dataDir = this.getDataDir()
         const keyPath = globalThis?.process?.env?.METING_COOKIE_KEY_FILE
             || path.join(dataDir, COOKIE_KEY_FILE)
         if (fs.existsSync(keyPath)) {
             const targetKeyPath = path.join(targetDir, COOKIE_KEY_FILE)
-            fs.copyFileSync(keyPath, targetKeyPath)
-            try { fs.chmodSync(targetKeyPath, 0o600) } catch {}
+            this.writeFileAtomicSync(targetKeyPath, fs.readFileSync(keyPath, 'utf-8'), 0o600)
         }
 
         if (fs.existsSync(dataDir)) {
             const entries = fs.readdirSync(dataDir, { withFileTypes: true })
             for (const entry of entries) {
                 if (BACKUP_EXCLUDED_NAMES.has(entry.name)) continue
-                if (entry.name.endsWith('.tmp') || entry.name.endsWith('.log')) continue
+                if (entry.name.endsWith('.tmp') || entry.name.endsWith('.log') || entry.name.includes('.corrupt-')) continue
                 const destPath = path.join(targetDir, entry.name)
                 if (fs.existsSync(destPath)) continue
                 const srcPath = path.join(dataDir, entry.name)
@@ -772,8 +970,25 @@ class DataStore {
         if (!force && this.lastBackupDate === dateKey) {
             return { success: false, skipped: true, reason: 'already_backed_up', date: dateKey }
         }
+        if (!force && this.corruptedModules.size > 0) {
+            console.warn('[DataStore] 存在损坏数据模块，拒绝覆盖每日备份:', [...this.corruptedModules].join(','))
+            return { success: false, skipped: true, reason: 'corrupted_store', date: dateKey }
+        }
         const backupRoot = this.getBackupDir()
         const targetDir = path.join(backupRoot, dateKey)
+        if (!force) {
+            const candidateDirs = [targetDir, ...this.listBackupDirs().map(item => item.dirPath)]
+            for (const existingDir of candidateDirs) {
+                if (!fs.existsSync(existingDir)) continue
+                const existingHasCookies = this.hasNonEmptyJsonObject(path.join(existingDir, COOKIES_FILE))
+                const existingHasTokens = this.hasNonEmptyJsonObject(path.join(existingDir, API_TOKENS_FILE))
+                if ((existingHasCookies && this.cookies.size === 0) || (existingHasTokens && this.apiTokens.size === 0)) {
+                    console.warn(`[DataStore] 检测到内存关键数据为空，拒绝覆盖有效备份 ${existingDir}`)
+                    return { success: false, skipped: true, reason: 'refuse_empty_overwrite', date: dateKey }
+                }
+                break
+            }
+        }
 
         this.isBackingUp = true
         try {
@@ -1133,14 +1348,14 @@ class DataStore {
         cookie.fmErrorCount = 0
         cookie.fmCooldownUntil = 0
         cookie.fmSuccessCount = (Number(cookie.fmSuccessCount) || 0) + 1
-        await this.saveToFile(['cookies'], { defer: true })
+        await this.saveToFile(['cookies'], { defer: true, delayMs: STATS_SAVE_DELAY_MS })
     }
 
     async recordCookieRequestSuccess(id) {
         const cookie = this.cookies.get(id)
         if (!cookie) return
         cookie.requestSuccessCount = (Number(cookie.requestSuccessCount) || 0) + 1
-        await this.saveToFile(['cookies'], { defer: true })
+        await this.saveToFile(['cookies'], { defer: true, delayMs: STATS_SAVE_DELAY_MS })
     }
 
     async setFmPriorityCookie(platform, cookieId, operator = 'system') {
@@ -1964,7 +2179,7 @@ class DataStore {
             matchedData.lastUsedAt = Date.now()
             matchedData.usageCount = (matchedData.usageCount || 0) + 1
             this.apiTokens.set(matchedId, matchedData)
-            void this.saveToFile(['apiTokens'], { defer: true })
+            void this.saveToFile(['apiTokens'], { defer: true, delayMs: STATS_SAVE_DELAY_MS })
             return { valid: true, tokenData: matchedData }
         }
         return { valid: false }
@@ -2007,4 +2222,5 @@ class DataStore {
 const store = new DataStore()
 await store.init()
 
+export { DataStore }
 export default store
